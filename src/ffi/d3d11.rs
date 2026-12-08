@@ -4837,7 +4837,7 @@ mod tests {
             }
             if let Some(dir) = std::env::var_os("FASTPLAY_EDITOR_PREVIEW_DIR") {
                 let mut rgba = canvas.clone();
-                for px in rgba.chunks_exact_mut(4) {
+                for px in rgba.as_chunks_mut::<4>().0.iter_mut() {
                     px.swap(0, 2);
                 }
                 let path = std::path::Path::new(&dir).join(format!("editor_{name}.png"));
