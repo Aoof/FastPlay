@@ -1,3 +1,4 @@
+pub mod edit_bar;
 pub mod hdr;
 pub mod hdr_validate;
 pub mod overlay_raster;

@@ -319,6 +319,9 @@ fn event_loop(
             }
         }
         timeline_ui.update(session, now)?;
+        if let Some(button) = timeline_ui.take_edit_click() {
+            handle_edit_button(session, button, now)?;
+        }
         session.tick(now)?;
         // A natural end-of-file (no loop/auto-replay/out-point) latches the
         // ended signal exactly once; auto-advance to the next queued item.
@@ -741,6 +744,29 @@ fn auto_advance_queue(
             QueueDirection::Next,
             now,
         ),
+    }
+}
+
+/// Act on a click on the on-screen edit bar. Every button maps onto the same
+/// command a key would send, so mouse and keyboard stay in step.
+fn handle_edit_button(
+    session: &mut PlaybackSession,
+    button: render::edit_bar::EditButton,
+    now: Instant,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use render::edit_bar::EditButton;
+    match button {
+        EditButton::SetIn => session.apply_command(SessionCommand::SetInPoint, now),
+        EditButton::SetOut => session.apply_command(SessionCommand::SetOutPoint, now),
+        EditButton::SpeedDown => session.apply_command(SessionCommand::StepPlaybackRate(-1), now),
+        EditButton::SpeedUp => session.apply_command(SessionCommand::StepPlaybackRate(1), now),
+        EditButton::SpeedReset => session.apply_command(SessionCommand::ResetPlaybackRate, now),
+        EditButton::Mute => session.apply_command(SessionCommand::ToggleMute, now),
+        EditButton::Done => session.apply_command(SessionCommand::ToggleEditMode, now),
+        EditButton::Export => {
+            run_export(session);
+            Ok(())
+        }
     }
 }
 

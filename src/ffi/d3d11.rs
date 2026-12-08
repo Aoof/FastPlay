@@ -3287,7 +3287,7 @@ fn render_timeline_bitmap(
     };
     let crate::render::overlay_raster::RasterizedShapes {
         width,
-        height,
+        mut height,
         mut pixels,
     } = shapes;
 
@@ -3307,6 +3307,48 @@ fn render_timeline_bitmap(
         draw_timeline_label(&mut pixels, width, height, &right_label, false)?;
     } else {
         draw_timeline_label(&mut pixels, width, height, &right_label, false)?;
+    }
+
+    // Edit mode stacks the control bar above the timeline rows.
+    if let Some(edit) = &model.edit {
+        use crate::render::edit_bar;
+        let bar_height = edit_bar::EDIT_BAR_HEIGHT_PX;
+        let mut bar = crate::render::overlay_raster::render_edit_bar_shapes(edit, width);
+        let buttons = edit_bar::button_layout(width);
+        let summary_right = buttons.last().map_or(width as i32, |first| first.left) - 8;
+        draw_label_rect(
+            &mut bar,
+            width,
+            bar_height,
+            &edit_bar::summary_text(edit),
+            RECT {
+                left: 20,
+                top: 0,
+                right: summary_right,
+                bottom: bar_height as i32,
+            },
+            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+            14,
+        )?;
+        for rect in &buttons {
+            draw_label_rect(
+                &mut bar,
+                width,
+                bar_height,
+                &edit_bar::button_label(edit, rect.button),
+                RECT {
+                    left: rect.left,
+                    top: rect.top,
+                    right: rect.right,
+                    bottom: rect.bottom,
+                },
+                DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+                14,
+            )?;
+        }
+        bar.extend_from_slice(&pixels);
+        pixels = bar;
+        height += bar_height;
     }
 
     Ok(Some(SubtitleBitmap {
@@ -4027,12 +4069,7 @@ fn draw_timeline_label(
     text: &str,
     align_left: bool,
 ) -> Result<(), Box<dyn Error>> {
-    if text.is_empty() {
-        return Ok(());
-    }
-
-    let mut text_wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
-    let mut draw_rect = RECT {
+    let draw_rect = RECT {
         left: 16,
         top: 4,
         right: width as i32 - 16,
@@ -4043,6 +4080,33 @@ fn draw_timeline_label(
     } else {
         DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX
     };
+    draw_label_rect(
+        destination_pixels,
+        width,
+        height,
+        text,
+        draw_rect,
+        draw_flags,
+        14,
+    )
+}
+
+/// Draw white `text` into `draw_rect` of a BGRA buffer, using a Segoe UI font
+/// `font_px` tall. Shared by the timeline times and the edit-bar controls.
+fn draw_label_rect(
+    destination_pixels: &mut [u8],
+    width: u32,
+    height: u32,
+    text: &str,
+    mut draw_rect: RECT,
+    draw_flags: windows::Win32::Graphics::Gdi::DRAW_TEXT_FORMAT,
+    font_px: i32,
+) -> Result<(), Box<dyn Error>> {
+    if text.is_empty() {
+        return Ok(());
+    }
+
+    let mut text_wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
 
     unsafe {
         let dc = CreateCompatibleDC(None);
@@ -4051,7 +4115,7 @@ fn draw_timeline_label(
         }
 
         let font = CreateFontW(
-            -14,
+            -font_px,
             0,
             0,
             0,

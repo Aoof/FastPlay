@@ -107,6 +107,11 @@ impl NativeWindow {
         self.inner.cursor_client_position()
     }
 
+    /// A left press (without Ctrl) since the last call, as a client position.
+    pub fn take_left_press(&self) -> Option<(i32, i32)> {
+        self.inner.take_left_press()
+    }
+
     pub fn is_left_button_down(&self) -> bool {
         self.inner.is_left_button_down()
     }

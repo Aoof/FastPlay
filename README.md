@@ -213,6 +213,8 @@ Press `E` (or **Media → Edit Mode**) to enter edit mode. The title bar shows `
 | `Enter`       | Choose a filename and export                                       |
 | `Esc` or `E`  | Leave edit mode                                                    |
 
+The mouse works too. In edit mode a bar above the timeline shows the clip being kept and its length after any speed change, with buttons for **In**, **Out**, speed **−** / readout / **+** (click the readout to reset to 1×), **Mute**, **Export** (it reads *Saving…* while an export runs) and **✕** to leave. Drag the In or Out marker on the timeline to move it; the video follows so you can see the cut.
+
 Exports are MP4. A speed change always re-encodes (H.264/AAC); a plain trim or a mute-only export stream-copies when the cut allows it. The suggested filename carries tags such as `_2x` and `_muted`. Mute and edit mode reset when a new file opens.
 
 Export needs the `ffmpeg` command-line tool. FastPlay looks beside the executable, on `PATH`, and in the usual winget, Chocolatey and Scoop folders. If it is missing, FastPlay offers to install it for your user through `winget` (`Gyan.FFmpeg`), falling back to a direct download from gyan.dev into `%LOCALAPPDATA%\FastPlay\ffmpeg\bin`.

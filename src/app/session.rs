@@ -53,7 +53,10 @@ use crate::{
         metrics::MetricsCollector,
         queues::QueueDefaults,
     },
-    render::presenter::Presenter,
+    render::{
+        edit_bar::{EditBarModel, EditButton},
+        presenter::Presenter,
+    },
 };
 
 const VERY_LATE_VIDEO_THRESHOLD: Duration = Duration::from_millis(400);
@@ -317,6 +320,22 @@ impl PlaybackSession {
 
     pub fn is_edit_mode(&self) -> bool {
         self.edit_mode.is_active()
+    }
+
+    /// The edit bar's contents, or `None` outside edit mode.
+    pub fn edit_bar_model(&self, hover: Option<EditButton>) -> Option<EditBarModel> {
+        if !self.edit_mode.is_active() {
+            return None;
+        }
+        Some(EditBarModel {
+            speed_centi: (self.playback_rate * 100.0).round() as u32,
+            muted: self.muted,
+            in_secs: self.clip_range.in_point().map(|d| d.as_secs()),
+            out_secs: self.clip_range.out_point().map(|d| d.as_secs()),
+            duration_secs: self.media_duration.map_or(0, |d| d.as_secs()),
+            hover,
+            exporting: self.active_export.is_some(),
+        })
     }
 
     /// Install FFmpeg on a worker thread; completion arrives as
@@ -659,6 +678,14 @@ impl PlaybackSession {
             }
             SessionCommand::SetOutPoint => {
                 self.clip_range.set_out_point(self.snapshot(now).position);
+                self.preview_range_if_editing();
+            }
+            SessionCommand::SetInPointAt(position) => {
+                self.clip_range.set_in_point(position);
+                self.preview_range_if_editing();
+            }
+            SessionCommand::SetOutPointAt(position) => {
+                self.clip_range.set_out_point(position);
                 self.preview_range_if_editing();
             }
             SessionCommand::ToggleEditMode => {

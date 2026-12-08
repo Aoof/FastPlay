@@ -14,6 +14,7 @@
 //! Buffers are tightly packed BGRA8, `width * height * 4` bytes, row-major with
 //! no padding, which is what `CreateTexture2D` is handed directly.
 
+use crate::render::edit_bar::{self, EditBarModel, EditButton, EDIT_BAR_HEIGHT_PX};
 use crate::render::timeline::{self, TimelineOverlayModel, TIMELINE_HEIGHT_PX};
 
 /// Narrowest timeline the layout math is valid for.
@@ -199,6 +200,56 @@ pub(crate) struct RasterizedShapes {
     pub width: u32,
     pub height: u32,
     pub pixels: Vec<u8>,
+}
+
+/// Rasterize the edit bar's backdrop and button faces (no text; the GDI seam
+/// draws the labels). Tightly packed BGRA8, `width * EDIT_BAR_HEIGHT_PX * 4`.
+pub(crate) fn render_edit_bar_shapes(model: &EditBarModel, width: u32) -> Vec<u8> {
+    let height = EDIT_BAR_HEIGHT_PX;
+    let mut pixels = vec![0u8; (width * height * 4) as usize];
+    // Colors are BGRA.
+    const ACCENT: [u8; 4] = [215, 135, 40, 235];
+    const ACCENT_HOVER: [u8; 4] = [235, 160, 70, 245];
+    const MUTED_ON: [u8; 4] = [70, 70, 225, 205];
+    const FACE: [u8; 4] = [255, 255, 255, 38];
+    const FACE_HOVER: [u8; 4] = [255, 255, 255, 90];
+    const DISABLED: [u8; 4] = [120, 120, 120, 150];
+
+    fill_rounded_rect(
+        &mut pixels,
+        width,
+        height,
+        8,
+        2,
+        width.saturating_sub(8),
+        height - 2,
+        8.0,
+        [24, 24, 24, 205],
+    );
+    for rect in edit_bar::button_layout(width) {
+        let hovered = model.hover == Some(rect.button);
+        let color = match rect.button {
+            EditButton::Export if model.exporting => DISABLED,
+            EditButton::Export if hovered => ACCENT_HOVER,
+            EditButton::Export => ACCENT,
+            EditButton::Mute if model.muted => MUTED_ON,
+            EditButton::SpeedReset if model.speed_centi != 100 && !hovered => [215, 135, 40, 150],
+            _ if hovered => FACE_HOVER,
+            _ => FACE,
+        };
+        fill_rounded_rect(
+            &mut pixels,
+            width,
+            height,
+            rect.left.max(0) as u32,
+            rect.top.max(0) as u32,
+            rect.right.max(0) as u32,
+            rect.bottom.max(0) as u32,
+            6.0,
+            color,
+        );
+    }
+    pixels
 }
 
 /// Rasterize the timeline overlay's shapes — gradient backdrop, track, in/out
@@ -542,6 +593,7 @@ mod tests {
             loop_enabled: false,
             in_point_marker_x: None,
             out_point_marker_x: None,
+            edit: None,
         }
     }
 

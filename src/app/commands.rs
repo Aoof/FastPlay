@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use crate::media::seek::SeekTarget;
 
 /// Commands that may be issued to the coordinator.
@@ -24,6 +26,9 @@ pub enum SessionCommand {
     SetInPoint,
     ClearInPoint,
     SetOutPoint,
+    /// Move a mark to an explicit time (dragging a timeline handle).
+    SetInPointAt(Duration),
+    SetOutPointAt(Duration),
     ClearOutPoint,
     ToggleLoopRange,
     ToggleEditMode,

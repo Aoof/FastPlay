@@ -3,7 +3,17 @@ use std::time::{Duration, Instant};
 use crate::app::commands::SessionCommand;
 use crate::app::session::PlaybackSession;
 use crate::media::seek::SeekTarget;
+use crate::render::edit_bar::{self, EditButton};
 use crate::render::timeline::{self, TimelineOverlayModel};
+
+/// How close (px) a press must land to a mark to grab it instead of scrubbing.
+const MARKER_GRAB_RADIUS_PX: i32 = 10;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Marker {
+    In,
+    Out,
+}
 
 pub const SEEK_OVERLAY_DURATION: Duration = Duration::from_millis(800);
 
@@ -14,6 +24,9 @@ pub struct TimelineUiState {
     scrub_origin: Option<Duration>,
     preview_target: Option<Duration>,
     last_overlay: Option<TimelineOverlayModel>,
+    drag_marker: Option<Marker>,
+    edit_hover: Option<EditButton>,
+    edit_click: Option<EditButton>,
     pub seek_overlay_until: Option<Instant>,
 }
 
@@ -26,12 +39,55 @@ impl TimelineUiState {
             scrub_origin: None,
             preview_target: None,
             last_overlay: None,
+            drag_marker: None,
+            edit_hover: None,
+            edit_click: None,
             seek_overlay_until: None,
         }
     }
 
     pub fn is_scrubbing(&self) -> bool {
         self.scrubbing
+    }
+
+    /// An edit-bar button pressed since the last call, for the event loop to act on.
+    pub fn take_edit_click(&mut self) -> Option<EditButton> {
+        self.edit_click.take()
+    }
+
+    /// Mark under client-space `x`, if one is within grab range.
+    fn marker_at(
+        session: &PlaybackSession,
+        viewport: (u32, u32),
+        duration: Duration,
+        x: i32,
+    ) -> Option<Marker> {
+        let distance = |mark: Option<Duration>| {
+            mark.map(|at| (timeline::marker_x(viewport.0, viewport.1, duration, at) - x).abs())
+        };
+        let in_distance = distance(session.in_point());
+        let out_distance = distance(session.out_point());
+        match (in_distance, out_distance) {
+            (Some(a), Some(b)) if a.min(b) <= MARKER_GRAB_RADIUS_PX => {
+                Some(if a <= b { Marker::In } else { Marker::Out })
+            }
+            (Some(a), None) if a <= MARKER_GRAB_RADIUS_PX => Some(Marker::In),
+            (None, Some(b)) if b <= MARKER_GRAB_RADIUS_PX => Some(Marker::Out),
+            _ => None,
+        }
+    }
+
+    fn move_dragged_marker(
+        &self,
+        session: &mut PlaybackSession,
+        target: Duration,
+        now: Instant,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        match self.drag_marker {
+            Some(Marker::In) => session.apply_command(SessionCommand::SetInPointAt(target), now),
+            Some(Marker::Out) => session.apply_command(SessionCommand::SetOutPointAt(target), now),
+            None => Ok(()),
+        }
     }
 
     pub fn cancel_scrub(
@@ -46,6 +102,7 @@ impl TimelineUiState {
             }
         }
         self.scrubbing = false;
+        self.drag_marker = None;
         self.scrub_origin = None;
         self.preview_target = None;
         Ok(())
@@ -56,6 +113,8 @@ impl TimelineUiState {
         session: &mut PlaybackSession,
         now: Instant,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        // Taken first so a press is never left latched, whichever path returns.
+        let latched_press = session.window().take_left_press();
         let Some(duration) = session.media_duration() else {
             self.scrubbing = false;
             self.preview_target = None;
@@ -72,8 +131,28 @@ impl TimelineUiState {
             timeline::activation_hit_test(viewport_width, viewport_height, x, y)
         });
 
+        self.edit_hover = if session.is_edit_mode() && !is_borderless {
+            cursor
+                .and_then(|(x, y)| edit_bar::hit_test_client(viewport_width, viewport_height, x, y))
+        } else {
+            None
+        };
+
+        // Edit-bar buttons act on the press itself, from the latched position,
+        // so a quick click is caught even if it ends before this tick.
+        if session.is_edit_mode() && !is_borderless {
+            if let Some((x, y)) = latched_press {
+                if let Some(button) =
+                    edit_bar::hit_test_client(viewport_width, viewport_height, x, y)
+                {
+                    self.edit_click = Some(button);
+                }
+            }
+        }
+
         if is_borderless {
             self.scrubbing = false;
+            self.drag_marker = None;
             self.scrub_origin = None;
             self.preview_target = None;
         } else if !self.was_left_button_down && left_button_down && !session.window().is_ctrl_held()
@@ -84,6 +163,11 @@ impl TimelineUiState {
                     self.scrub_was_paused = session.is_paused();
                     let snapshot = session.snapshot(now);
                     self.scrub_origin = Some(snapshot.position.min(duration));
+                    self.drag_marker = if session.is_edit_mode() {
+                        Self::marker_at(session, (viewport_width, viewport_height), duration, x)
+                    } else {
+                        None
+                    };
                     let target = timeline::scrub_target_from_cursor(
                         viewport_width,
                         viewport_height,
@@ -91,6 +175,7 @@ impl TimelineUiState {
                         x,
                     );
                     self.preview_target = Some(target);
+                    self.move_dragged_marker(session, target, now)?;
                     self.scrub_seek(session, target, now)?;
                 }
             }
@@ -104,6 +189,7 @@ impl TimelineUiState {
                 );
                 if self.preview_target != Some(target) {
                     self.preview_target = Some(target);
+                    self.move_dragged_marker(session, target, now)?;
                     self.scrub_seek(session, target, now)?;
                 }
             }
@@ -124,6 +210,7 @@ impl TimelineUiState {
             self.scrub_origin = None;
             self.preview_target = None;
             self.scrubbing = false;
+            self.drag_marker = None;
         }
 
         let replay_indicator_active = session
@@ -150,6 +237,7 @@ impl TimelineUiState {
                 session.in_point(),
                 session.out_point(),
             )
+            .map(|model| model.with_edit(session.edit_bar_model(self.edit_hover)))
         } else {
             None
         };

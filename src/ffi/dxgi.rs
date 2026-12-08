@@ -420,6 +420,9 @@ struct WindowState {
     caption_tracking: Cell<bool>,
     caption_drag_origin: Cell<POINT>,
     left_button_down_owned: Cell<bool>,
+    /// Client position of the last left press nobody has consumed yet. Latched
+    /// so a click shorter than one UI-loop tick is not lost to polling.
+    left_press_latch: Cell<Option<(i32, i32)>>,
     ctrl_pan_active: Cell<bool>,
     ctrl_pan_last_client: Cell<POINT>,
 }
@@ -467,6 +470,7 @@ impl NativeWindowInner {
             caption_tracking: Cell::new(false),
             caption_drag_origin: Cell::new(POINT::default()),
             left_button_down_owned: Cell::new(false),
+            left_press_latch: Cell::new(None),
             ctrl_pan_active: Cell::new(false),
             ctrl_pan_last_client: Cell::new(POINT::default()),
         });
@@ -663,6 +667,11 @@ impl NativeWindowInner {
         }
 
         Ok(Some((cursor.x, cursor.y)))
+    }
+
+    /// The client position of a left press since the last call, if any.
+    pub fn take_left_press(&self) -> Option<(i32, i32)> {
+        self.state.left_press_latch.take()
     }
 
     pub fn is_left_button_down(&self) -> bool {
@@ -2665,6 +2674,12 @@ unsafe extern "system" fn window_proc(
                 SetCapture(hwnd);
                 // MK_CONTROL (0x0008) is set in wParam when Ctrl is held.
                 let ctrl_held = (wparam.0 as u32 & 0x0008) != 0;
+                if !ctrl_held {
+                    state.left_press_latch.set(Some((
+                        (lparam.0 & 0xFFFF) as i16 as i32,
+                        ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+                    )));
+                }
                 if ctrl_held && !state.caption_tracking.get() {
                     let x = (lparam.0 & 0xFFFF) as i16 as i32;
                     let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
