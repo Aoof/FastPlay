@@ -4741,7 +4741,18 @@ mod tests {
     #[test]
     fn editor_view_rasterizes_through_gdi() {
         use crate::render::editor_ui::{build, EditorModel, WidgetId};
-        let cases: [(&str, u32, u32, u32, bool, bool, u32, Option<WidgetId>); 3] = [
+        // (name, width, height, scale %, muted, stage hover, speed, hover)
+        type Case = (
+            &'static str,
+            u32,
+            u32,
+            u32,
+            bool,
+            bool,
+            u32,
+            Option<WidgetId>,
+        );
+        let cases: [Case; 3] = [
             (
                 "wide100",
                 1280,
