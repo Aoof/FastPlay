@@ -17,7 +17,8 @@ impl Default for AppSettings {
         Self {
             volume: DEFAULT_VOLUME,
             frameless_windowed: false,
-            menu_bar_mode: MenuBarMode::Visible,
+            // Chrome-free by default; Alt reveals the menu, Ctrl+Shift+M pins it.
+            menu_bar_mode: MenuBarMode::Hidden,
         }
     }
 }

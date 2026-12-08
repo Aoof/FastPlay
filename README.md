@@ -201,6 +201,15 @@ In/out points reset when a new file is opened.
 
 With both marks set, press `Ctrl+Shift+E` or choose **Media → Export Marked Range**. FastPlay uses stream copy for safe MP4-family keyframe cuts and accurate H.264/AAC transcoding otherwise. Release packages include the required FFmpeg tools.
 
+## Install for your user (no MSI needed)
+
+```powershell
+.\scripts\install-local.ps1            # build release, copy to %LOCALAPPDATA%\Programs\FastPlay, register
+.\scripts\install-local.ps1 -Uninstall
+```
+
+This adds a Start menu shortcut and registers FastPlay for common video types, so it appears under **Settings → Apps → Default apps** and in **Open with**. Windows will not let a program make itself the default: pick FastPlay for each video type there. The menu bar is hidden by default (press `Alt` to reveal it, `Ctrl+Shift+M` to pin it).
+
 ## Edit mode: trim, speed up, mute
 
 Press `E` (or **Media → Edit Mode**) to enter edit mode. The title bar shows `EDIT`, the timeline stays visible, and a marked range loops as a preview.
