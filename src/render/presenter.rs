@@ -5,10 +5,12 @@ use crate::{
     },
     platform::window::NativeWindow,
     render::{
+        editor_ui::{DrawOp, EditorFrame, REGION_COUNT},
         hdr::{swapchain_kind_for_path, VideoPresentationPath},
         surface_registry::{SurfaceRegistry, VideoSurfaceHandle},
         swapchain::SwapChainPresenter,
         timeline::TimelineOverlayModel,
+        Rect,
     },
 };
 
@@ -32,6 +34,10 @@ pub struct Presenter {
     subtitle_overlay: Option<SubtitleOverlay>,
     timeline_overlay: Option<SubtitleOverlay>,
     timeline_model: Option<TimelineOverlayModel>,
+    /// Editor view: one full-window texture painted a region at a time.
+    editor_overlay: Option<SubtitleOverlay>,
+    /// What each editor region last painted, to skip unchanged regions.
+    editor_regions: [Option<(Rect, Vec<DrawOp>)>; REGION_COUNT],
     volume_overlay: Option<SubtitleOverlay>,
     volume_text: Option<String>,
     idle_overlay: Option<SubtitleOverlay>,
@@ -56,6 +62,8 @@ impl Presenter {
             current_surface: None,
             subtitle_overlay: None,
             timeline_overlay: None,
+            editor_overlay: None,
+            editor_regions: Default::default(),
             timeline_model: None,
             volume_overlay: None,
             volume_text: None,
@@ -102,7 +110,9 @@ impl Presenter {
                     &self.device,
                     &entry.surface,
                     self.subtitle_overlay.as_ref(),
-                    self.timeline_overlay.as_ref(),
+                    self.editor_overlay
+                        .as_ref()
+                        .or(self.timeline_overlay.as_ref()),
                     self.volume_overlay.as_ref(),
                     self.recent_overlay.as_ref().or(self.help_overlay.as_ref()),
                     view,
@@ -114,7 +124,9 @@ impl Presenter {
             &self.device,
             [0.08, 0.10, 0.14, 1.0],
             self.idle_overlay.as_ref(),
-            self.timeline_overlay.as_ref(),
+            self.editor_overlay
+                .as_ref()
+                .or(self.timeline_overlay.as_ref()),
             self.volume_overlay.as_ref(),
             self.recent_overlay.as_ref().or(self.help_overlay.as_ref()),
         )
@@ -137,7 +149,9 @@ impl Presenter {
                     &self.device,
                     &entry.surface,
                     self.subtitle_overlay.as_ref(),
-                    self.timeline_overlay.as_ref(),
+                    self.editor_overlay
+                        .as_ref()
+                        .or(self.timeline_overlay.as_ref()),
                     self.volume_overlay.as_ref(),
                     self.recent_overlay.as_ref().or(self.help_overlay.as_ref()),
                     view,
@@ -149,7 +163,9 @@ impl Presenter {
             &self.device,
             [0.08, 0.10, 0.14, 1.0],
             self.idle_overlay.as_ref(),
-            self.timeline_overlay.as_ref(),
+            self.editor_overlay
+                .as_ref()
+                .or(self.timeline_overlay.as_ref()),
             self.volume_overlay.as_ref(),
             self.recent_overlay.as_ref().or(self.help_overlay.as_ref()),
         )
@@ -395,6 +411,74 @@ impl Presenter {
         Ok(true)
     }
 
+    /// Paint the editor view. Only regions whose display list changed are
+    /// re-rasterized and re-uploaded; `None` removes the editor overlay.
+    /// Returns whether anything on screen changed.
+    pub fn set_editor_frame(
+        &mut self,
+        frame: Option<&EditorFrame>,
+        viewport_width: u32,
+        viewport_height: u32,
+    ) -> Result<bool, Box<dyn std::error::Error>> {
+        let Some(frame) = frame else {
+            let had = self.editor_overlay.is_some();
+            self.clear_editor_overlay();
+            return Ok(had);
+        };
+        let mut changed = false;
+        let size_matches = self.editor_overlay.as_ref().is_some_and(|o| {
+            o.width == viewport_width.max(1) && o.height == viewport_height.max(1)
+        });
+        if !size_matches {
+            self.editor_regions = Default::default();
+            self.editor_overlay = Some(
+                self.device
+                    .create_editor_overlay(viewport_width, viewport_height)?,
+            );
+            changed = true;
+        }
+        let Some(overlay) = self.editor_overlay.as_ref() else {
+            return Ok(changed);
+        };
+        // Regions that left the frame (the panel in compact mode) are erased.
+        for (index, slot) in self.editor_regions.iter_mut().enumerate() {
+            let present = frame.regions.iter().any(|r| r.id.index() == index);
+            if !present {
+                if let Some((rect, _)) = slot.take() {
+                    let blank = crate::ffi::d3d11::rasterize_editor_region(&rect, &[])?;
+                    self.device.update_overlay_region(overlay, &rect, &blank);
+                    changed = true;
+                }
+            }
+        }
+        for region in &frame.regions {
+            let slot = &mut self.editor_regions[region.id.index()];
+            if slot
+                .as_ref()
+                .is_some_and(|(rect, ops)| *rect == region.rect && *ops == region.ops)
+            {
+                continue;
+            }
+            if let Some((old, _)) = slot.as_ref() {
+                if *old != region.rect {
+                    let blank = crate::ffi::d3d11::rasterize_editor_region(old, &[])?;
+                    self.device.update_overlay_region(overlay, old, &blank);
+                }
+            }
+            let pixels = crate::ffi::d3d11::rasterize_editor_region(&region.rect, &region.ops)?;
+            self.device
+                .update_overlay_region(overlay, &region.rect, &pixels);
+            *slot = Some((region.rect, region.ops.clone()));
+            changed = true;
+        }
+        Ok(changed)
+    }
+
+    fn clear_editor_overlay(&mut self) {
+        self.editor_overlay = None;
+        self.editor_regions = Default::default();
+    }
+
     pub fn set_volume_overlay(
         &mut self,
         text: Option<&str>,
@@ -472,6 +556,7 @@ impl Presenter {
         self.timeline_model = None;
         self.volume_overlay = None;
         self.volume_text = None;
+        self.clear_editor_overlay();
     }
 
     pub fn surfaces_alive(&self) -> usize {

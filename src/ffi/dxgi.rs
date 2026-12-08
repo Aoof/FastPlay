@@ -423,6 +423,10 @@ struct WindowState {
     /// Client position of the last left press nobody has consumed yet. Latched
     /// so a click shorter than one UI-loop tick is not lost to polling.
     left_press_latch: Cell<Option<(i32, i32)>>,
+    /// Editor view: the preview stage as `(left, top, right, bottom)`. Clicks
+    /// outside it belong to the editor controls, not to window dragging or the
+    /// double-click fullscreen toggle.
+    editor_stage: Cell<Option<(i32, i32, i32, i32)>>,
     ctrl_pan_active: Cell<bool>,
     ctrl_pan_last_client: Cell<POINT>,
 }
@@ -471,6 +475,7 @@ impl NativeWindowInner {
             caption_drag_origin: Cell::new(POINT::default()),
             left_button_down_owned: Cell::new(false),
             left_press_latch: Cell::new(None),
+            editor_stage: Cell::new(None),
             ctrl_pan_active: Cell::new(false),
             ctrl_pan_last_client: Cell::new(POINT::default()),
         });
@@ -648,6 +653,44 @@ impl NativeWindowInner {
             (rect.right - rect.left).max(0) as u32,
             (rect.bottom - rect.top).max(0) as u32,
         ))
+    }
+
+    /// Tell the window procedure where the editor's preview stage is (or that
+    /// the editor view is off).
+    pub fn set_editor_stage(&self, stage: Option<(i32, i32, i32, i32)>) {
+        self.state.editor_stage.set(stage);
+    }
+
+    /// Largest client area that fits the current monitor's work area.
+    pub fn max_client_size(&self) -> Option<(u32, u32)> {
+        // SAFETY: `hwnd` is the live window owned by this struct.
+        unsafe {
+            let monitor = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+                return None;
+            }
+            let work = info.rcWork;
+            let (chrome_w, chrome_h) = window_chrome_size(
+                self.state.is_frameless_windowed.get(),
+                menu_docked(&self.state),
+            )
+            .ok()?;
+            Some((
+                ((work.right - work.left) - chrome_w).max(1) as u32,
+                ((work.bottom - work.top) - chrome_h).max(1) as u32,
+            ))
+        }
+    }
+
+    /// DPI of the monitor the window is currently on (96 = 100%). Read live so
+    /// it follows the window across monitors.
+    pub fn dpi(&self) -> u32 {
+        // SAFETY: `hwnd` is the live window owned by this struct.
+        unsafe { GetDpiForWindow(self.hwnd) }.max(96)
     }
 
     pub fn cursor_client_position(&self) -> Result<Option<(i32, i32)>, Box<dyn Error>> {
@@ -2102,6 +2145,15 @@ unsafe fn point_is_in_timeline(hwnd: HWND, y: i32) -> bool {
     }
 }
 
+/// In the editor view, a click outside the preview stage lands on a control, so
+/// it must not drag a frameless window or toggle fullscreen.
+fn is_editor_chrome_click(state: &WindowState, x: i32, y: i32) -> bool {
+    state
+        .editor_stage
+        .get()
+        .is_some_and(|(l, t, r, b)| !(x >= l && x < r && y >= t && y < b))
+}
+
 unsafe fn measure_menu_button(hwnd: HWND, measure: *mut MEASUREITEMSTRUCT) -> bool {
     if measure.is_null() || (*measure).CtlType != ODT_MENU {
         return false;
@@ -2688,6 +2740,11 @@ unsafe extern "system" fn window_proc(
                 } else if state.is_frameless_windowed.get()
                     && !state.is_borderless.get()
                     && !point_is_in_timeline(hwnd, ((lparam.0 >> 16) & 0xFFFF) as i16 as i32)
+                    && !is_editor_chrome_click(
+                        state,
+                        (lparam.0 & 0xFFFF) as i16 as i32,
+                        ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+                    )
                 {
                     // In frameless mode the video surface replaces the title
                     // bar as the move handle. Keep timeline scrubbing and
@@ -2714,7 +2771,9 @@ unsafe extern "system" fn window_proc(
                 // bottom of the window.  Without this, rapidly clicking the
                 // timeline to seek triggers accidental fullscreen toggles.
                 let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-                let in_timeline = point_is_in_timeline(hwnd, y);
+                let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                let in_timeline =
+                    point_is_in_timeline(hwnd, y) || is_editor_chrome_click(state, x, y);
                 if !in_timeline {
                     state
                         .input_events

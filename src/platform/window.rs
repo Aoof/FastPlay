@@ -103,6 +103,22 @@ impl NativeWindow {
         self.inner.client_size()
     }
 
+    /// Editor view geometry for click routing; `None` when it is off.
+    pub fn set_editor_stage(&self, stage: Option<crate::render::Rect>) {
+        self.inner
+            .set_editor_stage(stage.map(|r| (r.left, r.top, r.right, r.bottom)));
+    }
+
+    /// Largest client size that fits the monitor's work area.
+    pub fn max_client_size(&self) -> Option<(u32, u32)> {
+        self.inner.max_client_size()
+    }
+
+    /// DPI of the window's current monitor (96 = 100%).
+    pub fn dpi(&self) -> u32 {
+        self.inner.dpi()
+    }
+
     pub fn cursor_client_position(&self) -> Result<Option<(i32, i32)>, Box<dyn std::error::Error>> {
         self.inner.cursor_client_position()
     }

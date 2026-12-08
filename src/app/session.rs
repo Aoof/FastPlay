@@ -53,10 +53,7 @@ use crate::{
         metrics::MetricsCollector,
         queues::QueueDefaults,
     },
-    render::{
-        edit_bar::{EditBarModel, EditButton},
-        presenter::Presenter,
-    },
+    render::{editor_layout, editor_ui::EditorFrame, presenter::Presenter},
 };
 
 const VERY_LATE_VIDEO_THRESHOLD: Duration = Duration::from_millis(400);
@@ -151,6 +148,11 @@ pub struct PlaybackSession {
     observed_frame_interval: Option<Duration>,
     last_presented_media_position: Option<Duration>,
     viewport: ViewportState,
+    /// Stage the video was last presented into; a change forces a re-present
+    /// (edit mode toggled, window resized, or moved to a monitor with another DPI).
+    last_stage: Option<crate::render::Rect>,
+    /// Client size before the editor grew the window, restored on exit.
+    pre_edit_client: Option<(u32, u32)>,
     needs_initial_resize: bool,
     has_shown_content: bool,
     pause_after_seek: bool,
@@ -268,6 +270,8 @@ impl PlaybackSession {
             observed_frame_interval: None,
             last_presented_media_position: None,
             viewport: ViewportState::new(),
+            last_stage: None,
+            pre_edit_client: None,
             needs_initial_resize: false,
             has_shown_content: false,
             pause_after_seek: false,
@@ -322,20 +326,35 @@ impl PlaybackSession {
         self.edit_mode.is_active()
     }
 
-    /// The edit bar's contents, or `None` outside edit mode.
-    pub fn edit_bar_model(&self, hover: Option<EditButton>) -> Option<EditBarModel> {
-        if !self.edit_mode.is_active() {
-            return None;
+    pub fn is_muted(&self) -> bool {
+        self.muted
+    }
+
+    /// Playback (and export) speed in hundredths, e.g. 150 for 1.5x.
+    pub fn speed_centi(&self) -> u32 {
+        (self.playback_rate * 100.0).round() as u32
+    }
+
+    pub fn is_exporting(&self) -> bool {
+        self.active_export.is_some()
+    }
+
+    /// Display scale of the monitor the window is on, in percent.
+    pub fn display_scale_pct(&self) -> u32 {
+        (editor_layout::scale_from_dpi(self.window.dpi()) * 100.0).round() as u32
+    }
+
+    /// Show (or remove) the editor view's controls. Cheap to call every tick:
+    /// unchanged regions are not repainted.
+    pub fn set_editor_frame(
+        &mut self,
+        frame: Option<&EditorFrame>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (w, h) = self.window.client_size()?;
+        if self.presenter.set_editor_frame(frame, w, h)? {
+            self.present_needed = true;
         }
-        Some(EditBarModel {
-            speed_centi: (self.playback_rate * 100.0).round() as u32,
-            muted: self.muted,
-            in_secs: self.clip_range.in_point().map(|d| d.as_secs()),
-            out_secs: self.clip_range.out_point().map(|d| d.as_secs()),
-            duration_secs: self.media_duration.map_or(0, |d| d.as_secs()),
-            hover,
-            exporting: self.active_export.is_some(),
-        })
+        Ok(())
     }
 
     /// Install FFmpeg on a worker thread; completion arrives as
@@ -355,13 +374,48 @@ impl PlaybackSession {
     }
 
     fn toggle_edit_mode(&mut self) {
+        if !self.edit_mode.is_active() && self.media_duration.is_none() {
+            self.show_status_message("Open a file to edit it.");
+            return;
+        }
         if self.edit_mode.toggle() {
             self.clip_range.enable_loop_if_range_complete();
             self.show_status_message(edit_mode::ENTER_HINT);
+            self.grow_window_for_editor();
         } else {
             self.show_status_message("Edit mode off");
+            self.restore_window_after_editor();
         }
         self.update_window_title();
+    }
+
+    /// Entering the editor grows the window to fill the screen's width or
+    /// height, whichever the video's aspect ratio reaches first.
+    fn grow_window_for_editor(&mut self) {
+        if self.window.is_borderless() {
+            return;
+        }
+        let Some((video_w, video_h)) = self.presenter.current_surface_size() else {
+            return;
+        };
+        let (video_w, video_h) = self.viewport.orient_dimensions(video_w, video_h);
+        let (Ok(current), Some((max_w, max_h))) =
+            (self.window.client_size(), self.window.max_client_size())
+        else {
+            return;
+        };
+        let scale = editor_layout::scale_from_dpi(self.window.dpi());
+        let (w, h) = editor_layout::fit_window_client_size(video_w, video_h, max_w, max_h, scale);
+        self.pre_edit_client = Some(current);
+        self.window.set_window_client_size(w, h);
+    }
+
+    fn restore_window_after_editor(&mut self) {
+        if let Some((w, h)) = self.pre_edit_client.take() {
+            if !self.window.is_borderless() {
+                self.window.set_window_client_size(w, h);
+            }
+        }
     }
 
     fn toggle_mute(&mut self) {
@@ -562,6 +616,7 @@ impl PlaybackSession {
             sink.set_muted(false);
         }
         self.edit_mode.exit();
+        self.pre_edit_client = None;
         // Resume opens begin decoding at `start_position`; record it so the
         // media-time origin is anchored at the file start rather than the
         // resume PTS (see observe_media_time_origin).
@@ -725,7 +780,7 @@ impl PlaybackSession {
                 }
             }
             SessionCommand::PanBy { dx, dy } => {
-                let viewport = self.presenter.viewport_size().unwrap_or((1, 1));
+                let (_, viewport) = self.video_area();
                 if self.viewport.pan_by(dx, dy, viewport) {
                     self.present_needed = true;
                 }
@@ -1023,8 +1078,16 @@ impl PlaybackSession {
             self.refresh_volume_overlay(now)?;
         }
 
+        let stage = self.current_stage();
+        if stage != self.last_stage {
+            self.last_stage = stage;
+            self.window.set_editor_stage(stage);
+            self.present_needed = true;
+        }
+
         if self.present_needed || self.screenshot_pending {
-            let view = self.viewport.transform();
+            let mut view = self.viewport.transform();
+            view.stage = stage;
             let render_result = if self.screenshot_pending {
                 self.screenshot_pending = false;
                 self.presenter
@@ -2657,11 +2720,38 @@ impl PlaybackSession {
         self.overlay.toggle_subtitles(&mut self.presenter)
     }
 
+    /// The editor's preview stage for the current window size and display DPI,
+    /// or `None` in player mode (video uses the whole window). Recomputed on
+    /// every call, so it tracks resizes and monitor/DPI changes.
+    fn current_stage(&self) -> Option<crate::render::Rect> {
+        if !self.edit_mode.is_active() || self.window.is_borderless() {
+            return None;
+        }
+        let (w, h) = self.window.client_size().ok()?;
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let scale = editor_layout::scale_from_dpi(self.window.dpi());
+        Some(editor_layout::EditorLayout::compute(w, h, scale).stage)
+    }
+
+    /// Origin and size of the area the video occupies: the editor stage, or
+    /// the whole viewport in player mode. Zoom and pan are relative to it.
+    fn video_area(&self) -> ((i32, i32), (u32, u32)) {
+        match self.current_stage() {
+            Some(stage) => (
+                (stage.left, stage.top),
+                (stage.width().max(1) as u32, stage.height().max(1) as u32),
+            ),
+            None => ((0, 0), self.presenter.viewport_size().unwrap_or((1, 1))),
+        }
+    }
+
     fn zoom_at_cursor(&mut self, delta: i16, cursor_x: i32, cursor_y: i32) {
-        let viewport = self.presenter.viewport_size().unwrap_or((1, 1));
+        let ((origin_x, origin_y), viewport) = self.video_area();
         if self
             .viewport
-            .zoom_at_cursor(delta, cursor_x, cursor_y, viewport)
+            .zoom_at_cursor(delta, cursor_x - origin_x, cursor_y - origin_y, viewport)
         {
             self.present_needed = true;
         }

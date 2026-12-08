@@ -1,7 +1,5 @@
 use std::time::Duration;
 
-use super::edit_bar::EditBarModel;
-
 pub const TIMELINE_ACTIVATION_ZONE_PX: i32 = 48;
 pub const TIMELINE_HEIGHT_PX: u32 = 44;
 
@@ -34,15 +32,6 @@ pub struct TimelineOverlayModel {
     pub loop_enabled: bool,
     pub in_point_marker_x: Option<i32>,
     pub out_point_marker_x: Option<i32>,
-    /// Edit-mode controls stacked above the timeline rows.
-    pub edit: Option<EditBarModel>,
-}
-
-impl TimelineOverlayModel {
-    pub fn with_edit(mut self, edit: Option<EditBarModel>) -> Self {
-        self.edit = edit;
-        self
-    }
 }
 
 pub fn activation_hit_test(viewport_width: u32, viewport_height: u32, x: i32, y: i32) -> bool {
@@ -111,25 +100,7 @@ pub fn build_overlay_model(
         loop_enabled,
         in_point_marker_x: in_point.map(point_to_marker_x),
         out_point_marker_x: out_point.map(point_to_marker_x),
-        edit: None,
     })
-}
-
-/// Client x of the timeline track position for time `at` (marker/handle x).
-pub fn marker_x(
-    viewport_width: u32,
-    viewport_height: u32,
-    duration: Duration,
-    at: Duration,
-) -> i32 {
-    let layout = layout(viewport_width, viewport_height);
-    let track_width = (layout.track_right - layout.track_left).max(1) as f64;
-    let ratio = if duration.is_zero() {
-        0.0
-    } else {
-        (at.min(duration).as_secs_f64() / duration.as_secs_f64()).clamp(0.0, 1.0)
-    };
-    layout.track_left + (track_width * ratio).round() as i32
 }
 
 pub fn layout(viewport_width: u32, viewport_height: u32) -> TimelineLayout {
@@ -382,16 +353,5 @@ mod tests {
         assert_eq!(format_timestamp(3600), "1:00:00");
         assert_eq!(format_timestamp(3661), "1:01:01");
         assert_eq!(format_timestamp(36000), "10:00:00");
-    }
-
-    #[test]
-    fn marker_x_matches_the_overlay_model_markers() {
-        let duration = Duration::from_secs(40);
-        let at = Duration::from_secs(13);
-        let model =
-            build_overlay_model(W, H, Duration::ZERO, None, duration, false, Some(at), None)
-                .unwrap();
-        assert_eq!(model.in_point_marker_x, Some(marker_x(W, H, duration, at)));
-        assert_eq!(marker_x(W, H, Duration::ZERO, at), layout(W, H).track_left);
     }
 }

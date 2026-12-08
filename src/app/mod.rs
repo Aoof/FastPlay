@@ -4,6 +4,7 @@ pub mod commands;
 pub mod decode_thread;
 pub mod drop_stats;
 pub mod edit_mode;
+pub mod editor_ui;
 pub mod events;
 pub mod input_dispatch;
 pub mod media_ext;

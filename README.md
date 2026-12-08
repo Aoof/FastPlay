@@ -222,7 +222,14 @@ Press `E` (or **Media → Edit Mode**) to enter edit mode. The title bar shows `
 | `Enter`       | Choose a filename and export                                       |
 | `Esc` or `E`  | Leave edit mode                                                    |
 
-The mouse works too. In edit mode a bar above the timeline shows the clip being kept and its length after any speed change, with buttons for **In**, **Out**, speed **−** / readout / **+** (click the readout to reset to 1×), **Mute**, **Export** (it reads *Saving…* while an export runs) and **✕** to leave. Drag the In or Out marker on the timeline to move it; the video follows so you can see the cut.
+Edit mode opens an editor view. The window grows to fill the screen (and returns to its old size when you leave), and the video sits in a preview stage:
+
+- **Top bar:** *Back to player*, the file name, a keyboard-shortcut hint for whatever you hover, *?* for shortcuts and the **Export** button.
+- **Under the preview:** time readout, jump to start/end, −5 s, play/pause, +5 s, loop and fullscreen. Hovering the preview shows rotate left/right and reset view.
+- **Timeline:** *Trim start*, *Trim end* and *Clear trim*, plus the kept length (and the length after any speed change). A ruler, one clip bar for the whole file with draggable trim handles (the part you cut is dimmed), a playhead you can drag or click, and a speaker button to mute.
+- **Right panel:** **Speed** (slider over the supported speeds, 0.5×/1×/1.5×/2× chips and a reset) and **Audio** (mute switch). On narrow windows the panel folds into the timeline toolbar.
+
+Everything on screen mirrors an existing shortcut, and all keyboard shortcuts keep working. The layout scales with display DPI and follows the window to another monitor. Fullscreen (`Ctrl+H`) hides the panels.
 
 Exports are MP4. A speed change always re-encodes (H.264/AAC); a plain trim or a mute-only export stream-copies when the cut allows it. The suggested filename carries tags such as `_2x` and `_muted`. Mute and edit mode reset when a new file opens.
 

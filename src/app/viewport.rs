@@ -56,6 +56,7 @@ impl ViewportState {
             pan_x: self.pan_x,
             pan_y: self.pan_y,
             rotation_quarter_turns: self.rotation_quarter_turns,
+            stage: None,
         }
     }
 

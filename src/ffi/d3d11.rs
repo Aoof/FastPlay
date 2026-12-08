@@ -32,11 +32,12 @@ use windows::{
                 ID3D11VideoProcessorEnumerator1, ID3D11VideoProcessorOutputView,
                 D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_DECODER, D3D11_BIND_SHADER_RESOURCE,
                 D3D11_BIND_VERTEX_BUFFER, D3D11_BLEND_DESC, D3D11_BLEND_INV_SRC_ALPHA,
-                D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD, D3D11_BLEND_SRC_ALPHA, D3D11_BUFFER_DESC,
-                D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_CPU_ACCESS_READ, D3D11_CPU_ACCESS_WRITE,
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_FILTER_MIN_MAG_MIP_LINEAR,
-                D3D11_INPUT_ELEMENT_DESC, D3D11_INPUT_PER_VERTEX_DATA, D3D11_MAPPED_SUBRESOURCE,
-                D3D11_MAP_READ, D3D11_MAP_WRITE_DISCARD, D3D11_SAMPLER_DESC, D3D11_SDK_VERSION,
+                D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD, D3D11_BLEND_SRC_ALPHA, D3D11_BOX,
+                D3D11_BUFFER_DESC, D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_CPU_ACCESS_READ,
+                D3D11_CPU_ACCESS_WRITE, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_INPUT_ELEMENT_DESC,
+                D3D11_INPUT_PER_VERTEX_DATA, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
+                D3D11_MAP_WRITE_DISCARD, D3D11_SAMPLER_DESC, D3D11_SDK_VERSION,
                 D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC_0,
                 D3D11_SUBRESOURCE_DATA, D3D11_TEX2D_SRV, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV,
                 D3D11_TEXTURE2D_DESC, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DEFAULT,
@@ -1009,15 +1010,14 @@ impl D3D11Device {
             } else {
                 (disp_w, disp_h)
             };
-            let base_rect =
-                aspect_fit_rect(display_width, display_height, output_width, output_height);
-            let (source_rect, dest_rect) = compute_zoomed_rects(
+            let area = video_area(view, output_width, output_height);
+            let base_rect = aspect_fit_rect_in(display_width, display_height, &area);
+            let (source_rect, dest_rect) = compute_zoomed_rects_in(
                 &base_rect,
                 view,
                 surface.width,
                 surface.height,
-                output_width,
-                output_height,
+                &area,
                 rotation_quarter_turns,
             );
 
@@ -1366,14 +1366,14 @@ impl D3D11Device {
         } else {
             (disp_w, disp_h)
         };
-        let base_rect = aspect_fit_rect(display_width, display_height, output_width, output_height);
-        let (source_rect, dest_rect) = compute_zoomed_rects(
+        let area = video_area(view, output_width, output_height);
+        let base_rect = aspect_fit_rect_in(display_width, display_height, &area);
+        let (source_rect, dest_rect) = compute_zoomed_rects_in(
             &base_rect,
             view,
             surface.width,
             surface.height,
-            output_width,
-            output_height,
+            &area,
             rotation_quarter_turns,
         );
         let vertices = tone_map_quad_vertices(
@@ -1925,6 +1925,124 @@ float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
             width: bitmap.width,
             height: bitmap.height,
         }))
+    }
+
+    /// A transparent full-window overlay texture the editor paints into one
+    /// region at a time (see [`update_overlay_region`](Self::update_overlay_region)).
+    pub(crate) fn create_editor_overlay(
+        &self,
+        width: u32,
+        height: u32,
+    ) -> Result<SubtitleOverlay, Box<dyn Error>> {
+        let width = width.max(1);
+        let height = height.max(1);
+        let vertices = rect_quad_vertices(
+            &crate::render::Rect::new(0, 0, width as i32, height as i32),
+            width,
+            height,
+        );
+        let zeros = vec![0u8; (width as usize) * (height as usize) * 4];
+        let texture_desc = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let initial_data = D3D11_SUBRESOURCE_DATA {
+            pSysMem: zeros.as_ptr().cast(),
+            SysMemPitch: width.saturating_mul(4),
+            SysMemSlicePitch: 0,
+        };
+        let vertex_buffer_desc = D3D11_BUFFER_DESC {
+            ByteWidth: (size_of::<SubtitleVertex>() * vertices.len()) as u32,
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_VERTEX_BUFFER.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+            StructureByteStride: 0,
+        };
+        let vertex_buffer_data = D3D11_SUBRESOURCE_DATA {
+            pSysMem: vertices.as_ptr().cast(),
+            SysMemPitch: 0,
+            SysMemSlicePitch: 0,
+        };
+        let mut texture = None;
+        let mut shader_resource_view = None;
+        let mut vertex_buffer = None;
+        // SAFETY: descriptors and initial data are valid for the calls; the
+        // device is the live one this struct owns.
+        unsafe {
+            self.device
+                .CreateTexture2D(&texture_desc, Some(&initial_data), Some(&mut texture))?;
+            self.device.CreateShaderResourceView(
+                texture
+                    .as_ref()
+                    .ok_or(D3D11Error("CreateTexture2D returned no editor texture"))?,
+                None,
+                Some(&mut shader_resource_view),
+            )?;
+            self.device.CreateBuffer(
+                &vertex_buffer_desc,
+                Some(&vertex_buffer_data),
+                Some(&mut vertex_buffer),
+            )?;
+        }
+        Ok(SubtitleOverlay {
+            texture: texture.ok_or(D3D11Error("CreateTexture2D returned no editor texture"))?,
+            shader_resource_view: shader_resource_view.ok_or(D3D11Error(
+                "CreateShaderResourceView returned no editor view",
+            ))?,
+            vertex_buffer: vertex_buffer
+                .ok_or(D3D11Error("CreateBuffer returned no editor vertex buffer"))?,
+            width,
+            height,
+        })
+    }
+
+    /// Overwrite one rectangle of `overlay` with tightly packed BGRA `pixels`.
+    pub(crate) fn update_overlay_region(
+        &self,
+        overlay: &SubtitleOverlay,
+        rect: &crate::render::Rect,
+        pixels: &[u8],
+    ) {
+        let left = rect.left.clamp(0, overlay.width as i32) as u32;
+        let top = rect.top.clamp(0, overlay.height as i32) as u32;
+        let right = rect.right.clamp(0, overlay.width as i32) as u32;
+        let bottom = rect.bottom.clamp(0, overlay.height as i32) as u32;
+        let region_w = (rect.right - rect.left).max(0) as usize;
+        if right <= left || bottom <= top || pixels.len() < region_w * (bottom - top) as usize * 4 {
+            return;
+        }
+        let dest = D3D11_BOX {
+            left,
+            top,
+            front: 0,
+            right,
+            bottom,
+            back: 1,
+        };
+        // SAFETY: the box lies inside the texture and `pixels` covers every
+        // row it reads at the given pitch.
+        unsafe {
+            self.context.UpdateSubresource(
+                &overlay.texture,
+                0,
+                Some(&dest),
+                pixels.as_ptr().cast(),
+                (region_w * 4) as u32,
+                0,
+            );
+        }
     }
 
     pub(crate) fn create_volume_overlay(
@@ -2789,38 +2907,57 @@ fn subtitle_quad_vertices(
 }
 
 fn timeline_quad_vertices(
-    _overlay_width: u32,
+    overlay_width: u32,
     overlay_height: u32,
     viewport_height: u32,
 ) -> [SubtitleVertex; 6] {
-    let top_px = (viewport_height as i32 - overlay_height as i32 - 10).max(0) as f32;
-    let bottom_px = (top_px + overlay_height as f32).min(viewport_height as f32);
-    let top = 1.0 - top_px / viewport_height as f32 * 2.0;
-    let bottom = 1.0 - bottom_px / viewport_height as f32 * 2.0;
+    let top_px = (viewport_height as i32 - overlay_height as i32 - 10).max(0);
+    let bottom_px = (top_px + overlay_height as i32).min(viewport_height as i32);
+    rect_quad_vertices(
+        &crate::render::Rect::new(0, top_px, overlay_width as i32, bottom_px),
+        overlay_width,
+        viewport_height,
+    )
+}
+
+/// Two triangles placing a whole overlay bitmap at `rect` (client pixels) of a
+/// `viewport_width` x `viewport_height` output. Any overlay can be positioned
+/// this way, which the editor panels rely on.
+fn rect_quad_vertices(
+    rect: &crate::render::Rect,
+    viewport_width: u32,
+    viewport_height: u32,
+) -> [SubtitleVertex; 6] {
+    let vw = viewport_width.max(1) as f32;
+    let vh = viewport_height.max(1) as f32;
+    let left = rect.left as f32 / vw * 2.0 - 1.0;
+    let right = rect.right as f32 / vw * 2.0 - 1.0;
+    let top = 1.0 - rect.top as f32 / vh * 2.0;
+    let bottom = 1.0 - rect.bottom as f32 / vh * 2.0;
 
     [
         SubtitleVertex {
-            position: [-1.0, top, 0.0],
+            position: [left, top, 0.0],
             texcoord: [0.0, 0.0],
         },
         SubtitleVertex {
-            position: [1.0, top, 0.0],
+            position: [right, top, 0.0],
             texcoord: [1.0, 0.0],
         },
         SubtitleVertex {
-            position: [-1.0, bottom, 0.0],
+            position: [left, bottom, 0.0],
             texcoord: [0.0, 1.0],
         },
         SubtitleVertex {
-            position: [-1.0, bottom, 0.0],
+            position: [left, bottom, 0.0],
             texcoord: [0.0, 1.0],
         },
         SubtitleVertex {
-            position: [1.0, top, 0.0],
+            position: [right, top, 0.0],
             texcoord: [1.0, 0.0],
         },
         SubtitleVertex {
-            position: [1.0, bottom, 0.0],
+            position: [right, bottom, 0.0],
             texcoord: [1.0, 1.0],
         },
     ]
@@ -2916,19 +3053,56 @@ fn idle_quad_vertices(
     ]
 }
 
+#[cfg(test)]
 fn aspect_fit_rect(
     source_width: u32,
     source_height: u32,
     output_width: u32,
     output_height: u32,
 ) -> RECT {
-    if source_width == 0 || source_height == 0 || output_width == 0 || output_height == 0 {
-        return RECT {
+    aspect_fit_rect_in(
+        source_width,
+        source_height,
+        &RECT {
             left: 0,
             top: 0,
             right: output_width as i32,
             bottom: output_height as i32,
-        };
+        },
+    )
+}
+
+/// The area video may occupy: the view's stage clamped to the output, or the
+/// whole output when no stage is set (player mode).
+fn video_area(view: &crate::render::ViewTransform, output_width: u32, output_height: u32) -> RECT {
+    let full = RECT {
+        left: 0,
+        top: 0,
+        right: output_width as i32,
+        bottom: output_height as i32,
+    };
+    let Some(stage) = view.stage else {
+        return full;
+    };
+    let area = RECT {
+        left: stage.left.clamp(0, full.right),
+        top: stage.top.clamp(0, full.bottom),
+        right: stage.right.clamp(0, full.right),
+        bottom: stage.bottom.clamp(0, full.bottom),
+    };
+    if area.right <= area.left || area.bottom <= area.top {
+        full
+    } else {
+        area
+    }
+}
+
+/// Aspect-fit a `source_width` x `source_height` picture into `area`.
+fn aspect_fit_rect_in(source_width: u32, source_height: u32, area: &RECT) -> RECT {
+    let output_width = (area.right - area.left).max(0) as u32;
+    let output_height = (area.bottom - area.top).max(0) as u32;
+    if source_width == 0 || source_height == 0 || output_width == 0 || output_height == 0 {
+        return *area;
     }
 
     let source_aspect = source_width as f32 / source_height as f32;
@@ -2944,8 +3118,8 @@ fn aspect_fit_rect(
         (output_width as i32, height.round() as i32)
     };
 
-    let left = ((output_width as i32 - dest_width) / 2).max(0);
-    let top = ((output_height as i32 - dest_height) / 2).max(0);
+    let left = area.left + ((output_width as i32 - dest_width) / 2).max(0);
+    let top = area.top + ((output_height as i32 - dest_height) / 2).max(0);
     RECT {
         left,
         top,
@@ -2968,6 +3142,7 @@ fn aspect_fit_rect(
 /// picture is a vertical span of the source texture. Cropping on the wrong axis
 /// takes a region of the wrong shape, which the rotate-then-fit stretches to
 /// fill the dest rect — so zooming a rotated video used to smear it.
+#[cfg(test)]
 fn compute_zoomed_rects(
     base: &RECT,
     view: &crate::render::ViewTransform,
@@ -2975,6 +3150,31 @@ fn compute_zoomed_rects(
     source_height: u32,
     output_width: u32,
     output_height: u32,
+    rotation_quarter_turns: u8,
+) -> (RECT, RECT) {
+    compute_zoomed_rects_in(
+        base,
+        view,
+        source_width,
+        source_height,
+        &RECT {
+            left: 0,
+            top: 0,
+            right: output_width as i32,
+            bottom: output_height as i32,
+        },
+        rotation_quarter_turns,
+    )
+}
+
+/// [`compute_zoomed_rects`] clipped to `clip` (the video area) instead of the
+/// whole output, so zoomed video never draws over the editor's panels.
+fn compute_zoomed_rects_in(
+    base: &RECT,
+    view: &crate::render::ViewTransform,
+    source_width: u32,
+    source_height: u32,
+    clip: &RECT,
     rotation_quarter_turns: u8,
 ) -> (RECT, RECT) {
     let full_source = RECT {
@@ -3000,12 +3200,10 @@ fn compute_zoomed_rects(
     let vt = cy - vh * 0.5 + view.pan_y;
 
     // Clip the virtual rect to the output bounds.
-    let out_w = output_width as f32;
-    let out_h = output_height as f32;
-    let cl = vl.max(0.0);
-    let ct = vt.max(0.0);
-    let cr = (vl + vw).min(out_w);
-    let cb = (vt + vh).min(out_h);
+    let cl = vl.max(clip.left as f32);
+    let ct = vt.max(clip.top as f32);
+    let cr = (vl + vw).min(clip.right as f32);
+    let cb = (vt + vh).min(clip.bottom as f32);
 
     if cr <= cl || cb <= ct {
         // Entirely off-screen — present nothing.
@@ -3276,6 +3474,169 @@ fn render_subtitle_bitmap(
     }
 }
 
+/// Rasterize one editor region: shapes on the CPU, then its text through GDI
+/// (grayscale-antialiased, composited in each op's colour). Returns tightly
+/// packed BGRA of the region's size, ready for `update_overlay_region`.
+pub(crate) fn rasterize_editor_region(
+    rect: &crate::render::Rect,
+    ops: &[crate::render::editor_ui::DrawOp],
+) -> Result<Vec<u8>, Box<dyn Error>> {
+    use crate::render::editor_ui::{Align, DrawOp, Font};
+    use windows::Win32::Graphics::Gdi::{
+        ANTIALIASED_QUALITY, DT_END_ELLIPSIS, DT_RIGHT, FW_NORMAL, FW_SEMIBOLD, HFONT,
+    };
+
+    let width = rect.width().max(1) as u32;
+    let height = rect.height().max(1) as u32;
+    let mut pixels = vec![0u8; (width as usize) * (height as usize) * 4];
+    let origin = (rect.left, rect.top);
+    crate::render::overlay_raster::raster_editor_shapes(&mut pixels, width, height, origin, ops);
+    if !ops.iter().any(|op| matches!(op, DrawOp::Text { .. })) {
+        return Ok(pixels);
+    }
+
+    // SAFETY: standard GDI off-screen text. Every handle created here is
+    // deselected and deleted before returning, on every path.
+    unsafe {
+        let dc = CreateCompatibleDC(None);
+        if dc.0.is_null() {
+            return Err(Box::new(D3D11Error("CreateCompatibleDC returned null")));
+        }
+        let mut bmi = BITMAPINFO::default();
+        bmi.bmiHeader = BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width as i32,
+            biHeight: -(height as i32),
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        };
+        let mut bits: *mut c_void = null_mut();
+        let bitmap =
+            CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0).unwrap_or_default();
+        if bitmap.0.is_null() || bits.is_null() {
+            delete_gdi_dc(dc);
+            return Err(Box::new(D3D11Error(
+                "CreateDIBSection failed for editor text",
+            )));
+        }
+        let old_bitmap = SelectObject(dc, HGDIOBJ(bitmap.0));
+        let _ = SetBkMode(dc, TRANSPARENT);
+        let _ = SetTextColor(dc, COLORREF(0x00FF_FFFF));
+        let dib = std::slice::from_raw_parts_mut(bits.cast::<u8>(), pixels.len());
+
+        let mut fonts: Vec<((Font, i32), HFONT)> = Vec::new();
+        let mut failure = None;
+        for op in ops {
+            let DrawOp::Text {
+                rect: text_rect,
+                text,
+                color,
+                px,
+                align,
+                font,
+            } = op
+            else {
+                continue;
+            };
+            if text.is_empty() {
+                continue;
+            }
+            let handle = match fonts.iter().find(|(key, _)| *key == (*font, *px)) {
+                Some((_, handle)) => *handle,
+                None => {
+                    let (face, weight) = match font {
+                        Font::Ui => (windows::core::w!("Segoe UI"), FW_NORMAL.0 as i32),
+                        Font::UiBold => (windows::core::w!("Segoe UI"), FW_SEMIBOLD.0 as i32),
+                        Font::Icons => (windows::core::w!("Segoe MDL2 Assets"), FW_NORMAL.0 as i32),
+                        Font::Symbols => (windows::core::w!("Segoe UI Symbol"), FW_NORMAL.0 as i32),
+                    };
+                    let handle = CreateFontW(
+                        -*px,
+                        0,
+                        0,
+                        0,
+                        weight,
+                        0,
+                        0,
+                        0,
+                        DEFAULT_CHARSET.0 as u32,
+                        OUT_DEFAULT_PRECIS.0 as u32,
+                        CLIP_DEFAULT_PRECIS.0 as u32,
+                        ANTIALIASED_QUALITY.0 as u32,
+                        DEFAULT_PITCH.0 as u32 | FF_DONTCARE.0 as u32,
+                        face,
+                    );
+                    if handle.0.is_null() {
+                        failure = Some("CreateFontW returned null for editor text");
+                        break;
+                    }
+                    fonts.push(((*font, *px), handle));
+                    handle
+                }
+            };
+            let local = RECT {
+                left: text_rect.left - origin.0,
+                top: text_rect.top - origin.1,
+                right: text_rect.right - origin.0,
+                bottom: text_rect.bottom - origin.1,
+            };
+            let clip_l = local.left.clamp(0, width as i32) as usize;
+            let clip_r = local.right.clamp(0, width as i32) as usize;
+            let clip_t = local.top.clamp(0, height as i32) as usize;
+            let clip_b = local.bottom.clamp(0, height as i32) as usize;
+            if clip_r <= clip_l || clip_b <= clip_t {
+                continue;
+            }
+            // Clear just this op's rectangle so earlier text does not bleed in.
+            for y in clip_t..clip_b {
+                let row = (y * width as usize + clip_l) * 4;
+                dib[row..row + (clip_r - clip_l) * 4].fill(0);
+            }
+            let old_font = SelectObject(dc, HGDIOBJ(handle.0));
+            let mut wide: Vec<u16> = text.encode_utf16().collect();
+            let mut draw_rect = local;
+            let align_flag = match align {
+                Align::Left => DT_LEFT,
+                Align::Center => DT_CENTER,
+                Align::Right => DT_RIGHT,
+            };
+            let _ = DrawTextW(
+                dc,
+                &mut wide,
+                &mut draw_rect,
+                align_flag | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
+            );
+            let _ = SelectObject(dc, old_font);
+            for y in clip_t..clip_b {
+                for x in clip_l..clip_r {
+                    let offset = (y * width as usize + x) * 4;
+                    let intensity = dib[offset].max(dib[offset + 1]).max(dib[offset + 2]);
+                    if intensity == 0 {
+                        continue;
+                    }
+                    let alpha = (intensity as u32 * color[3] as u32 / 255) as u8;
+                    crate::render::overlay_raster::blend_pixel(
+                        &mut pixels[offset..offset + 4],
+                        [color[0], color[1], color[2], alpha],
+                    );
+                }
+            }
+        }
+        let _ = SelectObject(dc, old_bitmap);
+        for (_, handle) in fonts {
+            delete_gdi_object(HGDIOBJ(handle.0));
+        }
+        delete_gdi_object(HGDIOBJ(bitmap.0));
+        delete_gdi_dc(dc);
+        if let Some(message) = failure {
+            return Err(Box::new(D3D11Error(message)));
+        }
+    }
+    Ok(pixels)
+}
+
 fn render_timeline_bitmap(
     model: &crate::render::timeline::TimelineOverlayModel,
 ) -> Result<Option<SubtitleBitmap>, Box<dyn Error>> {
@@ -3287,7 +3648,7 @@ fn render_timeline_bitmap(
     };
     let crate::render::overlay_raster::RasterizedShapes {
         width,
-        mut height,
+        height,
         mut pixels,
     } = shapes;
 
@@ -3307,48 +3668,6 @@ fn render_timeline_bitmap(
         draw_timeline_label(&mut pixels, width, height, &right_label, false)?;
     } else {
         draw_timeline_label(&mut pixels, width, height, &right_label, false)?;
-    }
-
-    // Edit mode stacks the control bar above the timeline rows.
-    if let Some(edit) = &model.edit {
-        use crate::render::edit_bar;
-        let bar_height = edit_bar::EDIT_BAR_HEIGHT_PX;
-        let mut bar = crate::render::overlay_raster::render_edit_bar_shapes(edit, width);
-        let buttons = edit_bar::button_layout(width);
-        let summary_right = buttons.last().map_or(width as i32, |first| first.left) - 8;
-        draw_label_rect(
-            &mut bar,
-            width,
-            bar_height,
-            &edit_bar::summary_text(edit),
-            RECT {
-                left: 20,
-                top: 0,
-                right: summary_right,
-                bottom: bar_height as i32,
-            },
-            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
-            14,
-        )?;
-        for rect in &buttons {
-            draw_label_rect(
-                &mut bar,
-                width,
-                bar_height,
-                &edit_bar::button_label(edit, rect.button),
-                RECT {
-                    left: rect.left,
-                    top: rect.top,
-                    right: rect.right,
-                    bottom: rect.bottom,
-                },
-                DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
-                14,
-            )?;
-        }
-        bar.extend_from_slice(&pixels);
-        pixels = bar;
-        height += bar_height;
     }
 
     Ok(Some(SubtitleBitmap {
@@ -4416,6 +4735,188 @@ mod tests {
         (rect.right - rect.left) as f32 / (rect.bottom - rect.top) as f32
     }
 
+    /// Paints the editor view through the real rasterizer (shapes + GDI text)
+    /// over a fake video frame and checks it drew something in every region.
+    /// With `FASTPLAY_EDITOR_PREVIEW_DIR` set it also writes PNGs to look at.
+    #[test]
+    fn editor_view_rasterizes_through_gdi() {
+        use crate::render::editor_ui::{build, EditorModel, WidgetId};
+        let cases: [(&str, u32, u32, u32, bool, bool, u32, Option<WidgetId>); 3] = [
+            (
+                "wide100",
+                1280,
+                800,
+                100,
+                false,
+                false,
+                100,
+                Some(WidgetId::PlayPause),
+            ),
+            (
+                "hidpi150",
+                1920,
+                1080,
+                150,
+                true,
+                true,
+                150,
+                Some(WidgetId::TrimStart),
+            ),
+            ("compact", 800, 600, 100, false, false, 50, None),
+        ];
+        for (name, w, h, pct, muted, stage_hover, speed, hover) in cases {
+            let model = EditorModel {
+                width: w,
+                height: h,
+                scale_pct: pct,
+                position_ms: 38_400,
+                duration_ms: 91_000,
+                in_ms: Some(12_000),
+                out_ms: Some(66_000),
+                paused: name == "wide100",
+                looping: true,
+                muted,
+                speed_centi: speed,
+                exporting: false,
+                file_name: "holiday-clip-final.mp4".into(),
+                hover,
+                pressed: None,
+                stage_hover,
+            };
+            let frame = build(&model);
+            // Fake video: a gradient inside the stage, black elsewhere.
+            let mut canvas = [0u8, 0, 0, 255].repeat((w * h) as usize);
+            let stage = frame.layout.stage;
+            for y in stage.top..stage.bottom {
+                for x in stage.left..stage.right {
+                    let o = ((y as u32 * w + x as u32) * 4) as usize;
+                    let g = (60 + (x * 90 / stage.right.max(1))) as u8;
+                    canvas[o..o + 4].copy_from_slice(&[g / 2, g, g / 3, 255]);
+                }
+            }
+            for region in &frame.regions {
+                let px = rasterize_editor_region(&region.rect, &region.ops).expect("raster");
+                let rw = region.rect.width() as usize;
+                let mut painted = 0usize;
+                for row in 0..region.rect.height() as usize {
+                    for col in 0..rw {
+                        let s = (row * rw + col) * 4;
+                        if px[s + 3] == 0 {
+                            continue;
+                        }
+                        painted += 1;
+                        let x = region.rect.left as usize + col;
+                        let y = region.rect.top as usize + row;
+                        if x < w as usize && y < h as usize {
+                            let d = (y * w as usize + x) * 4;
+                            crate::render::overlay_raster::blend_pixel(
+                                &mut canvas[d..d + 4],
+                                [px[s], px[s + 1], px[s + 2], px[s + 3]],
+                            );
+                        }
+                    }
+                }
+                if region.id != crate::render::editor_ui::RegionId::StageTools || stage_hover {
+                    assert!(
+                        painted > 0,
+                        "{name}: region {:?} painted nothing",
+                        region.id
+                    );
+                }
+            }
+            if let Some(dir) = std::env::var_os("FASTPLAY_EDITOR_PREVIEW_DIR") {
+                let mut rgba = canvas.clone();
+                for px in rgba.chunks_exact_mut(4) {
+                    px.swap(0, 2);
+                }
+                let path = std::path::Path::new(&dir).join(format!("editor_{name}.png"));
+                let file = std::fs::File::create(path).expect("create png");
+                let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w, h);
+                enc.set_color(png::ColorType::Rgba);
+                enc.set_depth(png::BitDepth::Eight);
+                enc.write_header()
+                    .expect("png header")
+                    .write_image_data(&rgba)
+                    .expect("png data");
+            }
+        }
+    }
+
+    #[test]
+    fn stage_fit_stays_inside_the_stage_and_keeps_aspect() {
+        let stage = RECT {
+            left: 0,
+            top: 48,
+            right: 1000,
+            bottom: 548,
+        };
+        let fit = aspect_fit_rect_in(1920, 1080, &stage);
+        assert!(fit.left >= stage.left && fit.right <= stage.right);
+        assert!(fit.top >= stage.top && fit.bottom <= stage.bottom);
+        let ratio = (fit.right - fit.left) as f32 / (fit.bottom - fit.top) as f32;
+        assert!((ratio - 16.0 / 9.0).abs() < 0.02);
+        // The stage is wider than 16:9, so the video is pillarboxed inside the
+        // stage (centred horizontally), not inside the window.
+        assert_eq!(fit.top, stage.top);
+        assert_eq!(fit.bottom, stage.bottom);
+        // Centred to within the odd-pixel remainder.
+        assert!(((fit.left - stage.left) - (stage.right - fit.right)).abs() <= 1);
+    }
+
+    #[test]
+    fn zoomed_video_is_clipped_to_the_stage() {
+        let stage = RECT {
+            left: 100,
+            top: 50,
+            right: 900,
+            bottom: 500,
+        };
+        let view = crate::render::ViewTransform {
+            zoom: 3.0,
+            pan_x: 0.0,
+            pan_y: 0.0,
+            rotation_quarter_turns: 0,
+            stage: None,
+        };
+        let base = aspect_fit_rect_in(1600, 900, &stage);
+        let (_, dest) = compute_zoomed_rects_in(&base, &view, 1600, 900, &stage, 0);
+        assert_eq!(dest, stage);
+    }
+
+    #[test]
+    fn video_area_defaults_to_the_output_and_clamps_the_stage() {
+        let mut view = crate::render::ViewTransform::default();
+        let full = video_area(&view, 800, 600);
+        assert_eq!(
+            (full.left, full.top, full.right, full.bottom),
+            (0, 0, 800, 600)
+        );
+        view.stage = Some(crate::render::Rect::new(-20, 40, 2000, 580));
+        let clamped = video_area(&view, 800, 600);
+        assert_eq!(
+            (clamped.left, clamped.top, clamped.right, clamped.bottom),
+            (0, 40, 800, 580)
+        );
+        // A degenerate stage falls back to the whole output.
+        view.stage = Some(crate::render::Rect::new(10, 10, 10, 10));
+        assert_eq!(video_area(&view, 800, 600).right, 800);
+    }
+
+    #[test]
+    fn rect_quad_covers_the_requested_pixels() {
+        let quad = rect_quad_vertices(&crate::render::Rect::new(0, 0, 100, 50), 100, 100);
+        assert_eq!(quad[0].position[0], -1.0);
+        assert_eq!(quad[1].position[0], 1.0);
+        assert_eq!(quad[0].position[1], 1.0);
+        assert_eq!(quad[5].position[1], 0.0);
+        // The timeline quad is the same call with full width, 10 px above the bottom.
+        let timeline = timeline_quad_vertices(200, 44, 300);
+        assert_eq!(timeline[0].position[0], -1.0);
+        assert_eq!(timeline[1].position[0], 1.0);
+        let expected_top = 1.0 - (300.0 - 44.0 - 10.0) / 300.0 * 2.0;
+        assert!((timeline[0].position[1] - expected_top).abs() < 1e-6);
+    }
+
     #[test]
     fn zooming_a_rotated_video_crops_on_the_rotated_axes() {
         // A 16:9 source turned a quarter-turn and zoomed into a landscape
@@ -4428,6 +4929,7 @@ mod tests {
             pan_x: 0.0,
             pan_y: 0.0,
             rotation_quarter_turns: 1,
+            stage: None,
         };
         // Rotated display is 900x1600, aspect-fit into 1920x1080 => pillarboxed.
         let base = aspect_fit_rect(900, 1600, 1920, 1080);
@@ -4461,6 +4963,7 @@ mod tests {
                     pan_x: 40.0,
                     pan_y: -25.0,
                     rotation_quarter_turns: turns,
+                    stage: None,
                 };
                 let (dw, dh) = if turns % 2 == 1 {
                     (900, 1600)
@@ -4491,6 +4994,7 @@ mod tests {
             pan_x: 0.0,
             pan_y: 0.0,
             rotation_quarter_turns: 0,
+            stage: None,
         };
         let base = aspect_fit_rect(1600, 900, 1920, 1080);
         let (source, _) = compute_zoomed_rects(&base, &view, 1600, 900, 1920, 1080, 0);

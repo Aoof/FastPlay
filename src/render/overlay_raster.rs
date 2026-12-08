@@ -14,7 +14,7 @@
 //! Buffers are tightly packed BGRA8, `width * height * 4` bytes, row-major with
 //! no padding, which is what `CreateTexture2D` is handed directly.
 
-use crate::render::edit_bar::{self, EditBarModel, EditButton, EDIT_BAR_HEIGHT_PX};
+use crate::render::editor_ui::DrawOp;
 use crate::render::timeline::{self, TimelineOverlayModel, TIMELINE_HEIGHT_PX};
 
 /// Narrowest timeline the layout math is valid for.
@@ -202,55 +202,59 @@ pub(crate) struct RasterizedShapes {
     pub pixels: Vec<u8>,
 }
 
-/// Rasterize the edit bar's backdrop and button faces (no text; the GDI seam
-/// draws the labels). Tightly packed BGRA8, `width * EDIT_BAR_HEIGHT_PX * 4`.
-pub(crate) fn render_edit_bar_shapes(model: &EditBarModel, width: u32) -> Vec<u8> {
-    let height = EDIT_BAR_HEIGHT_PX;
-    let mut pixels = vec![0u8; (width * height * 4) as usize];
-    // Colors are BGRA. One accent, everything else neutral.
-    const ACCENT: [u8; 4] = [246, 120, 52, 255];
-    const ACCENT_HOVER: [u8; 4] = [255, 146, 84, 255];
-    const ACCENT_SOFT: [u8; 4] = [246, 120, 52, 120];
-    const ON: [u8; 4] = [255, 255, 255, 80];
-    const FACE: [u8; 4] = [255, 255, 255, 26];
-    const FACE_HOVER: [u8; 4] = [255, 255, 255, 70];
-    const DISABLED: [u8; 4] = [255, 255, 255, 40];
-
-    fill_rounded_rect(
-        &mut pixels,
-        width,
-        height,
-        8,
-        3,
-        width.saturating_sub(8),
-        height - 3,
-        17.0,
-        [14, 14, 14, 200],
-    );
-    for rect in edit_bar::button_layout(width) {
-        let hovered = model.hover == Some(rect.button);
-        let color = match rect.button {
-            EditButton::Export if model.exporting => DISABLED,
-            EditButton::Export if hovered => ACCENT_HOVER,
-            EditButton::Export => ACCENT,
-            EditButton::Mute if model.muted => ON,
-            EditButton::SpeedReset if model.speed_centi != 100 && !hovered => ACCENT_SOFT,
-            _ if hovered => FACE_HOVER,
-            _ => FACE,
-        };
-        fill_rounded_rect(
-            &mut pixels,
-            width,
-            height,
-            rect.left.max(0) as u32,
-            rect.top.max(0) as u32,
-            rect.right.max(0) as u32,
-            rect.bottom.max(0) as u32,
-            14.0,
-            color,
-        );
+/// Paint the rectangles and circles of an editor display list into a region
+/// buffer. `origin` is the region's top-left in client coordinates, so ops can
+/// stay in client space. Text ops are skipped: the GDI seam draws those.
+pub(crate) fn raster_editor_shapes(
+    pixels: &mut [u8],
+    width: u32,
+    height: u32,
+    origin: (i32, i32),
+    ops: &[DrawOp],
+) {
+    let local = |value: i32, base: i32, limit: u32| (value - base).clamp(0, limit as i32) as u32;
+    for op in ops {
+        match op {
+            DrawOp::Rect {
+                rect,
+                color,
+                radius,
+            } => {
+                let l = local(rect.left, origin.0, width);
+                let r = local(rect.right, origin.0, width);
+                let t = local(rect.top, origin.1, height);
+                let b = local(rect.bottom, origin.1, height);
+                if r <= l || b <= t {
+                    continue;
+                }
+                if *radius > 0 {
+                    fill_rounded_rect(pixels, width, height, l, t, r, b, *radius as f32, *color);
+                } else {
+                    for y in t..b {
+                        for x in l..r {
+                            let offset = ((y * width + x) * 4) as usize;
+                            blend_pixel(&mut pixels[offset..offset + 4], *color);
+                        }
+                    }
+                }
+            }
+            DrawOp::Circle {
+                cx,
+                cy,
+                radius,
+                color,
+            } => fill_circle_aa(
+                pixels,
+                width,
+                height,
+                (cx - origin.0) as f32,
+                (cy - origin.1) as f32,
+                *radius as f32,
+                *color,
+            ),
+            DrawOp::Text { .. } => {}
+        }
     }
-    pixels
 }
 
 /// Rasterize the timeline overlay's shapes — gradient backdrop, track, in/out
@@ -594,7 +598,6 @@ mod tests {
             loop_enabled: false,
             in_point_marker_x: None,
             out_point_marker_x: None,
-            edit: None,
         }
     }
 
