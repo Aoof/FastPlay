@@ -96,6 +96,14 @@ impl ClipRangeState {
         }
     }
 
+    /// Turn on range looping when both marks are set, so edit mode previews
+    /// the cut. Does nothing for an incomplete range.
+    pub fn enable_loop_if_range_complete(&mut self) {
+        if self.in_point.is_some() && self.out_point.is_some() {
+            self.loop_range = true;
+        }
+    }
+
     /// Handle the loop/replay toggle. When a range is set this toggles
     /// `loop_range`; otherwise it toggles the `auto_replay` preference.
     /// Returns `true` when `auto_replay` was toggled, so the caller can show

@@ -30,7 +30,9 @@ use app::session::PlaybackSession;
 use app::timeline_ui::TimelineUiState;
 use media::{seek::SeekTarget, source::MediaSource, video::VideoDecodePreference};
 use platform::input::InputEvent;
-use platform::open_dialog::{show_export_save_dialog, show_open_file_dialog};
+use platform::open_dialog::{
+    confirm_install_ffmpeg, show_export_save_dialog, show_open_file_dialog,
+};
 use platform::window::NativeWindow;
 
 /// How long the UI loop blocks on the message queue when the player is
@@ -254,7 +256,9 @@ fn event_loop(
                         Some(now + app::timeline_ui::SEEK_OVERLAY_DURATION);
                 }
                 InputEvent::EscapeKey => {
-                    if session.window().is_borderless() {
+                    if session.is_edit_mode() {
+                        session.apply_command(SessionCommand::ToggleEditMode, now)?;
+                    } else if session.window().is_borderless() {
                         session.apply_command(SessionCommand::ToggleBorderlessFullscreen, now)?;
                     }
                 }
@@ -284,20 +288,10 @@ fn event_loop(
                         open_single_file(session, recent, current, play_queue, source, now)?;
                     }
                 }
-                InputEvent::ExportRange => match session.export_range_request() {
-                    Ok(range) => {
-                        let suggested = media::export::suggested_filename(
-                            &range.source,
-                            range.start,
-                            range.end,
-                        );
-                        let hwnd = session.window().raw_window().hwnd();
-                        if let Some(destination) = show_export_save_dialog(hwnd, &suggested) {
-                            session.start_export(range, destination);
-                        }
-                    }
-                    Err(message) => session.show_status_message(message),
-                },
+                InputEvent::ExportRange => run_export(session),
+                // Enter trims while editing (outside edit mode it only acts in
+                // the recent-files overlay, handled earlier).
+                InputEvent::Confirm if session.is_edit_mode() => run_export(session),
                 InputEvent::QueuePrevious => {
                     navigate_queue(
                         session,
@@ -747,6 +741,32 @@ fn auto_advance_queue(
             QueueDirection::Next,
             now,
         ),
+    }
+}
+
+/// Export the marked range (or, in edit mode, the whole file by default),
+/// offering to install FFmpeg first when it is missing.
+fn run_export(session: &mut PlaybackSession) {
+    let range = match session.export_range_request() {
+        Ok(range) => range,
+        Err(message) => {
+            session.show_status_message(message);
+            return;
+        }
+    };
+    let hwnd = session.window().raw_window().hwnd();
+    if !media::ffmpeg_tools::is_available() {
+        if confirm_install_ffmpeg(hwnd) {
+            session.start_ffmpeg_install();
+        } else {
+            session.show_status_message("FFmpeg is required to export clips.");
+        }
+        return;
+    }
+    let suggested =
+        media::export::suggested_filename(&range.source, range.start, range.end, &range.options);
+    if let Some(destination) = show_export_save_dialog(hwnd, &suggested) {
+        session.start_export(range, destination);
     }
 }
 

@@ -26,6 +26,8 @@ pub enum SessionCommand {
     SetOutPoint,
     ClearOutPoint,
     ToggleLoopRange,
+    ToggleEditMode,
+    ToggleMute,
     FitWindow,
     HalfSizeWindow,
     ToggleDecodeInfo,

@@ -153,6 +153,8 @@ Use FastPlay when you want to double-click a local file and start watching it wi
 | `O`                   | Set out-point                                |
 | `Shift+O`             | Clear out-point                              |
 | `Ctrl+Shift+E`        | Export the marked In/Out range as MP4        |
+| `E`                   | Toggle edit mode (trim, speed, mute)         |
+| `M`                   | Mute / unmute                                |
 | `R`                   | Loop active range or toggle auto-replay      |
 | `MouseWheel`          | Adjust volume                                |
 | `Esc`                 | Exit borderless fullscreen                   |
@@ -198,6 +200,22 @@ Use `Shift+I` and `Shift+O` to clear individual points.
 In/out points reset when a new file is opened.
 
 With both marks set, press `Ctrl+Shift+E` or choose **Media → Export Marked Range**. FastPlay uses stream copy for safe MP4-family keyframe cuts and accurate H.264/AAC transcoding otherwise. Release packages include the required FFmpeg tools.
+
+## Edit mode: trim, speed up, mute
+
+Press `E` (or **Media → Edit Mode**) to enter edit mode. The title bar shows `EDIT`, the timeline stays visible, and a marked range loops as a preview.
+
+| Key           | In edit mode                                                       |
+| ------------- | ------------------------------------------------------------------ |
+| `I` / `O`     | Mark the trim start / end (unset ends default to the file's start / end) |
+| `[` / `]`     | Change speed (0.25×–2×); the speed you preview is the speed exported |
+| `M`           | Mute; the exported file has no audio track                         |
+| `Enter`       | Choose a filename and export                                       |
+| `Esc` or `E`  | Leave edit mode                                                    |
+
+Exports are MP4. A speed change always re-encodes (H.264/AAC); a plain trim or a mute-only export stream-copies when the cut allows it. The suggested filename carries tags such as `_2x` and `_muted`. Mute and edit mode reset when a new file opens.
+
+Export needs the `ffmpeg` command-line tool. FastPlay looks beside the executable, on `PATH`, and in the usual winget, Chocolatey and Scoop folders. If it is missing, FastPlay offers to install it for your user through `winget` (`Gyan.FFmpeg`), falling back to a direct download from gyan.dev into `%LOCALAPPDATA%\FastPlay\ffmpeg\bin`.
 
 ## Goals
 

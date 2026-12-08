@@ -19,6 +19,7 @@ use crate::{
         commands::SessionCommand,
         decode_thread::{DecodeThreadHandle, SeekDelivery},
         drop_stats::{VideoDropBuckets, VideoDropCause},
+        edit_mode::{self, EditModeState},
         events::SessionEvent,
         overlay::OverlayManager,
         state::PlaybackState,
@@ -34,7 +35,8 @@ use crate::{
     },
     media::{
         audio::{AudioStreamFormat, DecodedAudioFrame},
-        export::{self, ExportRange},
+        export::{self, ExportOptions, ExportRange},
+        ffmpeg_tools,
         seek::{PlaybackSnapshot, PositionKind, SeekTarget},
         source::MediaSource,
         subtitle::SubtitleTrack,
@@ -151,6 +153,10 @@ pub struct PlaybackSession {
     pause_after_seek: bool,
     playback_rate: f64,
     clip_range: ClipRangeState,
+    edit_mode: EditModeState,
+    /// Output mute, applied in the audio sink and to exports. Reset per file.
+    muted: bool,
+    ffmpeg_installing: bool,
     /// One-shot "playback just reached its natural end" signal, consumed by the
     /// event loop to drive play-queue auto-advance. See [`EndedSignal`].
     ended_signal: EndedSignal,
@@ -264,6 +270,9 @@ impl PlaybackSession {
             pause_after_seek: false,
             playback_rate: 1.0,
             clip_range: ClipRangeState::new(),
+            edit_mode: EditModeState::new(),
+            muted: false,
+            ffmpeg_installing: false,
             ended_signal: EndedSignal::default(),
             idle_pace_requested: false,
             cached_buffered_frames: Cell::new(None),
@@ -287,11 +296,69 @@ impl PlaybackSession {
             .current_source
             .as_ref()
             .ok_or("Open media before exporting.")?;
-        ExportRange::new(
-            source.path(),
-            self.clip_range.in_point(),
-            self.clip_range.out_point(),
-        )
+        let options = ExportOptions {
+            speed: self.playback_rate,
+            mute: self.muted,
+        };
+        if options.mute && !self.video_stream_expected {
+            return Err("Nothing to export: the file has no video.");
+        }
+        let (start, end) = if self.edit_mode.is_active() {
+            edit_mode::resolve_range(
+                self.clip_range.in_point(),
+                self.clip_range.out_point(),
+                self.media_duration,
+            )
+        } else {
+            (self.clip_range.in_point(), self.clip_range.out_point())
+        };
+        Ok(ExportRange::new(source.path(), start, end)?.with_options(options))
+    }
+
+    pub fn is_edit_mode(&self) -> bool {
+        self.edit_mode.is_active()
+    }
+
+    /// Install FFmpeg on a worker thread; completion arrives as
+    /// `SessionEvent::FfmpegInstallFinished`.
+    pub fn start_ffmpeg_install(&mut self) {
+        if self.ffmpeg_installing {
+            self.show_status_message("FFmpeg is already being installed.");
+            return;
+        }
+        self.ffmpeg_installing = true;
+        self.show_status_message("Installing FFmpeg…");
+        let sender = self.event_tx.clone();
+        thread::spawn(move || {
+            let result = ffmpeg_tools::install();
+            let _ = sender.send(SessionEvent::FfmpegInstallFinished { result });
+        });
+    }
+
+    fn toggle_edit_mode(&mut self) {
+        if self.edit_mode.toggle() {
+            self.clip_range.enable_loop_if_range_complete();
+            self.show_status_message(edit_mode::ENTER_HINT);
+        } else {
+            self.show_status_message("Edit mode off");
+        }
+        self.update_window_title();
+    }
+
+    fn toggle_mute(&mut self) {
+        self.muted = !self.muted;
+        if let Some(sink) = self.audio_sink.as_mut() {
+            sink.set_muted(self.muted);
+        }
+        self.show_status_message(if self.muted { "Muted" } else { "Unmuted" });
+        self.update_window_title();
+    }
+
+    /// While editing, completing a range starts previewing it on loop.
+    fn preview_range_if_editing(&mut self) {
+        if self.edit_mode.is_active() {
+            self.clip_range.enable_loop_if_range_complete();
+        }
     }
 
     pub fn start_export(&mut self, range: ExportRange, destination: PathBuf) {
@@ -471,6 +538,11 @@ impl PlaybackSession {
         self.overlay.active_subtitle_cue = None;
         self.overlay.active_subtitle_viewport = None;
         self.playback_rate = 1.0;
+        self.muted = false;
+        if let Some(sink) = self.audio_sink.as_mut() {
+            sink.set_muted(false);
+        }
+        self.edit_mode.exit();
         // Resume opens begin decoding at `start_position`; record it so the
         // media-time origin is anchored at the file start rather than the
         // resume PTS (see observe_media_time_origin).
@@ -580,12 +652,20 @@ impl PlaybackSession {
             }
             SessionCommand::SetInPoint => {
                 self.clip_range.set_in_point(self.snapshot(now).position);
+                self.preview_range_if_editing();
             }
             SessionCommand::ClearInPoint => {
                 self.clip_range.clear_in_point();
             }
             SessionCommand::SetOutPoint => {
                 self.clip_range.set_out_point(self.snapshot(now).position);
+                self.preview_range_if_editing();
+            }
+            SessionCommand::ToggleEditMode => {
+                self.toggle_edit_mode();
+            }
+            SessionCommand::ToggleMute => {
+                self.toggle_mute();
             }
             SessionCommand::ClearOutPoint => {
                 self.clip_range.clear_out_point();
@@ -1058,6 +1138,13 @@ impl PlaybackSession {
                             .unwrap_or("clip");
                         self.show_status_message(&format!("Exported {name}"));
                     }
+                    Err(error) => self.show_status_message(&error),
+                }
+            }
+            SessionEvent::FfmpegInstallFinished { result } => {
+                self.ffmpeg_installing = false;
+                match result {
+                    Ok(_) => self.show_status_message("FFmpeg installed. Press Enter to export."),
                     Err(error) => self.show_status_message(&error),
                 }
             }
@@ -2607,9 +2694,19 @@ impl PlaybackSession {
             .and_then(|s| s.path().file_name())
             .and_then(|n| n.to_str());
         let decode_label = self.active_decode_mode.map(|mode| mode.label());
-        let title = self
-            .overlay
-            .window_title(source_name, self.playback_rate, decode_label);
+        let mut tags: Vec<&str> = Vec::new();
+        if self.edit_mode.is_active() {
+            tags.push("EDIT");
+        }
+        if self.muted {
+            tags.push("MUTED");
+        }
+        let title = self.overlay.window_title_with_tags(
+            source_name,
+            self.playback_rate,
+            decode_label,
+            &tags,
+        );
         self.window.set_title(&title);
     }
 

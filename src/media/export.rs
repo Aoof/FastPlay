@@ -7,22 +7,68 @@
 use std::{
     ffi::OsString,
     fs,
-    os::windows::process::CommandExt,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Stdio,
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
 
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+use super::ffmpeg_tools::{self, hidden_command};
 
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Edits applied on top of the trim: playback speed and audio removal.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ExportOptions {
+    /// Output speed multiplier (1.0 = unchanged).
+    pub speed: f64,
+    /// Drop the audio track.
+    pub mute: bool,
+}
+
+impl Default for ExportOptions {
+    fn default() -> Self {
+        Self {
+            speed: 1.0,
+            mute: false,
+        }
+    }
+}
+
+impl ExportOptions {
+    pub fn changes_speed(&self) -> bool {
+        (self.speed - 1.0).abs() >= 0.01
+    }
+
+    /// Filename tag such as `2x`, `0.5x` or `muted`, joined with `_`.
+    fn filename_suffix(&self) -> String {
+        let mut parts = Vec::new();
+        if self.changes_speed() {
+            parts.push(format!("{}x", format_number(self.speed)));
+        }
+        if self.mute {
+            parts.push("muted".to_string());
+        }
+        if parts.is_empty() {
+            String::new()
+        } else {
+            format!("_{}", parts.join("_"))
+        }
+    }
+}
+
+/// Up to three decimals, without trailing zeros (`2`, `1.5`, `0.25`).
+fn format_number(value: f64) -> String {
+    let text = format!("{value:.3}");
+    text.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct ExportRange {
     pub source: PathBuf,
     pub start: Duration,
     pub end: Duration,
+    pub options: ExportOptions,
 }
 
 impl ExportRange {
@@ -40,7 +86,13 @@ impl ExportRange {
             source: source.into(),
             start,
             end,
+            options: ExportOptions::default(),
         })
+    }
+
+    pub fn with_options(mut self, options: ExportOptions) -> Self {
+        self.options = options;
+        self
     }
 
     pub fn duration(&self) -> Duration {
@@ -48,16 +100,22 @@ impl ExportRange {
     }
 }
 
-pub fn suggested_filename(source: &Path, start: Duration, end: Duration) -> String {
+pub fn suggested_filename(
+    source: &Path,
+    start: Duration,
+    end: Duration,
+    options: &ExportOptions,
+) -> String {
     let stem = source
         .file_stem()
         .and_then(|value| value.to_str())
         .filter(|value| !value.is_empty())
         .unwrap_or("clip");
     format!(
-        "{stem}_clip_{}-{}.mp4",
+        "{stem}_clip_{}-{}{}.mp4",
         filename_timestamp(start),
-        filename_timestamp(end)
+        filename_timestamp(end),
+        options.filename_suffix()
     )
 }
 
@@ -88,6 +146,16 @@ pub fn ffmpeg_arguments(
     temporary: &Path,
     strategy: ExportStrategy,
 ) -> Vec<OsString> {
+    let options = range.options;
+    // Changing speed re-times every frame, so it can never be a stream copy.
+    let strategy = if options.changes_speed() {
+        ExportStrategy::AccurateTranscode
+    } else {
+        strategy
+    };
+    // `-t` is an input option so it measures the *source* range; as an output
+    // option it would be applied after the speed filters and cut slow-motion
+    // exports short.
     let mut args: Vec<OsString> = vec![
         "-hide_banner".into(),
         "-loglevel".into(),
@@ -95,40 +163,75 @@ pub fn ffmpeg_arguments(
         "-nostdin".into(),
         "-ss".into(),
         ffmpeg_timestamp(range.start).into(),
-        "-i".into(),
-        range.source.as_os_str().to_owned(),
         "-t".into(),
         ffmpeg_timestamp(range.duration()).into(),
+        "-i".into(),
+        range.source.as_os_str().to_owned(),
         "-map".into(),
         "0:v?".into(),
-        "-map".into(),
-        "0:a?".into(),
+    ];
+    if options.mute {
+        args.push("-an".into());
+    } else {
+        args.extend(["-map".into(), "0:a?".into()]);
+    }
+    args.extend([
         "-map_metadata".into(),
         "0".into(),
         "-avoid_negative_ts".into(),
         "make_zero".into(),
         "-fflags".into(),
         "+genpts".into(),
-    ];
+    ]);
+    if options.changes_speed() {
+        args.extend([
+            "-filter:v".into(),
+            format!("setpts=PTS/{}", format_number(options.speed)).into(),
+        ]);
+        if !options.mute {
+            args.extend(["-filter:a".into(), atempo_chain(options.speed).into()]);
+        }
+    }
     match strategy {
         ExportStrategy::StreamCopy => args.extend(["-c".into(), "copy".into()]),
-        ExportStrategy::AccurateTranscode => args.extend([
-            "-c:v".into(),
-            "libx264".into(),
-            "-preset".into(),
-            "veryfast".into(),
-            "-crf".into(),
-            "18".into(),
-            "-c:a".into(),
-            "aac".into(),
-            "-b:a".into(),
-            "192k".into(),
-            "-movflags".into(),
-            "+faststart".into(),
-        ]),
+        ExportStrategy::AccurateTranscode => {
+            args.extend([
+                "-c:v".into(),
+                "libx264".into(),
+                "-preset".into(),
+                "veryfast".into(),
+                "-crf".into(),
+                "18".into(),
+            ]);
+            if !options.mute {
+                args.extend(["-c:a".into(), "aac".into(), "-b:a".into(), "192k".into()]);
+            }
+            args.extend(["-movflags".into(), "+faststart".into()]);
+        }
     }
     args.extend(["-y".into(), temporary.as_os_str().to_owned()]);
     args
+}
+
+/// `atempo` only accepts 0.5–2.0 per instance, so chain instances to reach
+/// other speeds (0.25× → `atempo=0.5,atempo=0.5`).
+fn atempo_chain(speed: f64) -> String {
+    let mut remaining = speed.clamp(0.1, 16.0);
+    let mut stages = Vec::new();
+    while remaining > 2.0 {
+        stages.push(2.0);
+        remaining /= 2.0;
+    }
+    while remaining < 0.5 {
+        stages.push(0.5);
+        remaining /= 0.5;
+    }
+    stages.push(remaining);
+    stages
+        .iter()
+        .map(|stage| format!("atempo={}", format_number(*stage)))
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 pub fn export_range(range: &ExportRange, destination: &Path) -> Result<(), String> {
@@ -154,11 +257,11 @@ pub fn export_range(range: &ExportRange, destination: &Path) -> Result<(), Strin
     }
 
     let temporary = temporary_path(destination);
-    let ffmpeg = find_tool("ffmpeg.exe").ok_or_else(|| {
-        "FFmpeg was not found. Install FFmpeg or place ffmpeg.exe beside FastPlay.".to_string()
+    let ffmpeg = ffmpeg_tools::locate(ffmpeg_tools::FFMPEG).ok_or_else(|| {
+        "FFmpeg was not found. Press Enter in edit mode to install it.".to_string()
     })?;
     let strategy = choose_strategy(range);
-    let output = hidden_tool_command(&ffmpeg)
+    let output = hidden_command(&ffmpeg)
         .args(ffmpeg_arguments(range, &temporary, strategy))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -187,30 +290,10 @@ pub fn export_range(range: &ExportRange, destination: &Path) -> Result<(), Strin
     result
 }
 
-fn hidden_tool_command(program: &Path) -> Command {
-    let mut command = Command::new(program);
-    command.creation_flags(CREATE_NO_WINDOW);
-    command
-}
-
-fn find_tool(name: &str) -> Option<PathBuf> {
-    if let Some(path) = std::env::var_os("FASTPLAY_FFMPEG_PATH").map(PathBuf::from) {
-        if name == "ffmpeg.exe" && path.is_file() {
-            return Some(path);
-        }
-    }
-    if let Ok(executable) = std::env::current_exe() {
-        if let Some(directory) = executable.parent() {
-            let adjacent = directory.join(name);
-            if adjacent.is_file() {
-                return Some(adjacent);
-            }
-        }
-    }
-    Some(PathBuf::from(name))
-}
-
 fn choose_strategy(range: &ExportRange) -> ExportStrategy {
+    if range.options.changes_speed() {
+        return ExportStrategy::AccurateTranscode;
+    }
     let mp4_family = range
         .source
         .extension()
@@ -231,11 +314,11 @@ fn choose_strategy(range: &ExportRange) -> ExportStrategy {
 }
 
 fn in_point_is_keyframe(range: &ExportRange) -> bool {
-    let Some(ffprobe) = find_tool("ffprobe.exe") else {
+    let Some(ffprobe) = ffmpeg_tools::locate(ffmpeg_tools::FFPROBE) else {
         return false;
     };
     let interval = format!("{}%+0.250000", ffmpeg_timestamp(range.start));
-    let output = hidden_tool_command(&ffprobe)
+    let output = hidden_command(&ffprobe)
         .args([
             OsString::from("-v"),
             OsString::from("error"),
@@ -315,13 +398,38 @@ mod tests {
     #[test]
     fn filename_keeps_source_container_and_formats_marks() {
         assert_eq!(
-            suggested_filename(Path::new("video.mp4"), seconds(32), seconds(47)),
+            suggested_filename(
+                Path::new("video.mp4"),
+                seconds(32),
+                seconds(47),
+                &ExportOptions::default()
+            ),
             "video_clip_00m32s-00m47s.mp4"
         );
         assert_eq!(
-            suggested_filename(Path::new("review.mkv"), seconds(3661), seconds(3723)),
+            suggested_filename(
+                Path::new("review.mkv"),
+                seconds(3661),
+                seconds(3723),
+                &ExportOptions::default()
+            ),
             "review_clip_01h01m01s-01h02m03s.mp4"
         );
+    }
+
+    #[test]
+    fn filename_tags_speed_and_mute() {
+        let name = |speed, mute| {
+            suggested_filename(
+                Path::new("v.mp4"),
+                seconds(1),
+                seconds(2),
+                &ExportOptions { speed, mute },
+            )
+        };
+        assert_eq!(name(2.0, false), "v_clip_00m01s-00m02s_2x.mp4");
+        assert_eq!(name(0.5, true), "v_clip_00m01s-00m02s_0.5x_muted.mp4");
+        assert_eq!(name(1.0, true), "v_clip_00m01s-00m02s_muted.mp4");
     }
 
     #[test]
@@ -397,5 +505,188 @@ mod tests {
             .unwrap()
             .to_string_lossy()
             .contains("fastplay-part"));
+    }
+
+    fn args_for(source: &str, options: ExportOptions) -> Vec<String> {
+        let range = ExportRange::new(source, Some(seconds(1)), Some(seconds(3)))
+            .unwrap()
+            .with_options(options);
+        let strategy = choose_strategy(&range);
+        ffmpeg_arguments(&range, Path::new("part.mp4"), strategy)
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    fn has_pair(args: &[String], a: &str, b: &str) -> bool {
+        args.windows(2).any(|pair| pair == [a, b])
+    }
+
+    #[test]
+    fn atempo_chain_stays_within_ffmpeg_limits() {
+        assert_eq!(atempo_chain(2.0), "atempo=2");
+        assert_eq!(atempo_chain(1.5), "atempo=1.5");
+        assert_eq!(atempo_chain(0.5), "atempo=0.5");
+        assert_eq!(atempo_chain(0.25), "atempo=0.5,atempo=0.5");
+        assert_eq!(atempo_chain(4.0), "atempo=2,atempo=2");
+    }
+
+    #[test]
+    fn speed_forces_transcode_and_retimes_video_and_audio() {
+        let args = args_for(
+            "a.mp4",
+            ExportOptions {
+                speed: 2.0,
+                mute: false,
+            },
+        );
+        assert!(has_pair(&args, "-filter:v", "setpts=PTS/2"));
+        assert!(has_pair(&args, "-filter:a", "atempo=2"));
+        assert!(has_pair(&args, "-c:v", "libx264"));
+        assert!(!has_pair(&args, "-c", "copy"));
+    }
+
+    #[test]
+    fn slow_motion_keeps_input_duration_limit_before_the_input() {
+        let args = args_for(
+            "a.mp4",
+            ExportOptions {
+                speed: 0.5,
+                mute: false,
+            },
+        );
+        let t = args.iter().position(|a| a == "-t").unwrap();
+        let i = args.iter().position(|a| a == "-i").unwrap();
+        assert!(t < i, "-t must be an input option");
+        assert!(has_pair(&args, "-filter:v", "setpts=PTS/0.5"));
+        assert!(has_pair(&args, "-filter:a", "atempo=0.5"));
+    }
+
+    #[test]
+    fn mute_drops_audio_but_can_still_stream_copy() {
+        let args = args_for(
+            "a.mp4",
+            ExportOptions {
+                speed: 1.0,
+                mute: true,
+            },
+        );
+        assert!(args.iter().any(|a| a == "-an"));
+        assert!(!has_pair(&args, "-map", "0:a?"));
+        assert!(has_pair(&args, "-map", "0:v?"));
+        // Mid-file cut on an mp4 without ffprobe keyframe confirmation may
+        // transcode, but must never carry an audio encoder or filter.
+        assert!(!has_pair(&args, "-c:a", "aac"));
+        assert!(!args.iter().any(|a| a == "-filter:a"));
+    }
+
+    #[test]
+    fn muted_speed_change_has_no_audio_filter() {
+        let args = args_for(
+            "a.mp4",
+            ExportOptions {
+                speed: 1.5,
+                mute: true,
+            },
+        );
+        assert!(args.iter().any(|a| a == "-an"));
+        assert!(!args.iter().any(|a| a == "-filter:a"));
+        assert!(has_pair(&args, "-filter:v", "setpts=PTS/1.5"));
+    }
+
+    #[test]
+    fn default_options_keep_original_arguments() {
+        let args = args_for("a.mp4", ExportOptions::default());
+        assert!(has_pair(&args, "-map", "0:a?"));
+        assert!(!args.iter().any(|a| a.starts_with("-filter")));
+        assert!(!args.iter().any(|a| a == "-an"));
+    }
+
+    /// Runs real FFmpeg against the repo's sample clip. Skipped when FFmpeg or
+    /// the sample is unavailable.
+    #[test]
+    fn exports_trim_speed_and_mute_with_real_ffmpeg() {
+        let sample = Path::new(env!("CARGO_MANIFEST_DIR")).join("validation/m5-smoke.mp4");
+        let (Some(_), Some(ffprobe)) = (
+            ffmpeg_tools::locate(ffmpeg_tools::FFMPEG),
+            ffmpeg_tools::locate(ffmpeg_tools::FFPROBE),
+        ) else {
+            return;
+        };
+        if !sample.is_file() {
+            return;
+        }
+        let probe = |path: &Path, entry: &str, select: &str| -> String {
+            let output = hidden_command(&ffprobe)
+                .args([
+                    "-v",
+                    "error",
+                    "-select_streams",
+                    select,
+                    "-show_entries",
+                    entry,
+                ])
+                .args(["-of", "default=noprint_wrappers=1:nokey=1"])
+                .arg(path)
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        };
+        let dir = std::env::temp_dir().join(format!("fastplay-export-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let total: f64 = probe(&sample, "format=duration", "v:0")
+            .lines()
+            .next()
+            .and_then(|line| line.parse().ok())
+            .expect("sample duration");
+        assert!(total > 2.0, "sample too short: {total}");
+        let end = Duration::from_secs_f64(total.min(4.0));
+        let run = |name: &str, options: ExportOptions| -> PathBuf {
+            let range = ExportRange::new(&sample, Some(Duration::ZERO), Some(end))
+                .unwrap()
+                .with_options(options);
+            let destination = dir.join(name);
+            export_range(&range, &destination).expect(name);
+            destination
+        };
+        let length =
+            |path: &Path| -> f64 { probe(path, "format=duration", "v:0").parse().unwrap() };
+        let plain = run("plain.mp4", ExportOptions::default());
+        let fast = run(
+            "fast.mp4",
+            ExportOptions {
+                speed: 2.0,
+                mute: false,
+            },
+        );
+        let muted = run(
+            "muted.mp4",
+            ExportOptions {
+                speed: 1.0,
+                mute: true,
+            },
+        );
+        let source_has_audio = !probe(&sample, "stream=codec_type", "a").is_empty();
+        let expected = end.as_secs_f64();
+        assert!(
+            (length(&plain) - expected).abs() < 0.6,
+            "plain {}",
+            length(&plain)
+        );
+        assert!(
+            (length(&fast) - expected / 2.0).abs() < 0.6,
+            "fast {}",
+            length(&fast)
+        );
+        assert!(
+            probe(&muted, "stream=codec_type", "a").is_empty(),
+            "muted has audio"
+        );
+        assert!(!probe(&muted, "stream=codec_type", "v").is_empty());
+        if source_has_audio {
+            assert!(!probe(&plain, "stream=codec_type", "a").is_empty());
+            assert!(!probe(&fast, "stream=codec_type", "a").is_empty());
+        }
+        let _ = fs::remove_dir_all(dir);
     }
 }

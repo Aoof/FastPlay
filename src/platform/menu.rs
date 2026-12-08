@@ -14,6 +14,7 @@ pub(crate) const MEDIA_NEXT: u16 = 1004;
 pub(crate) const MEDIA_SCREENSHOT: u16 = 1005;
 pub(crate) const MEDIA_EXIT: u16 = 1006;
 pub(crate) const MEDIA_EXPORT_RANGE: u16 = 1007;
+pub(crate) const MEDIA_EDIT_MODE: u16 = 1008;
 
 pub(crate) const PLAYBACK_TOGGLE_PAUSE: u16 = 1101;
 pub(crate) const PLAYBACK_SEEK_BACK: u16 = 1102;
@@ -31,6 +32,7 @@ pub(crate) const PLAYBACK_TOGGLE_LOOP: u16 = 1113;
 
 pub(crate) const AUDIO_VOLUME_UP: u16 = 1201;
 pub(crate) const AUDIO_VOLUME_DOWN: u16 = 1202;
+pub(crate) const AUDIO_MUTE: u16 = 1203;
 
 pub(crate) const VIDEO_ROTATE_CW: u16 = 1301;
 pub(crate) const VIDEO_ROTATE_CCW: u16 = 1302;
@@ -99,6 +101,7 @@ pub(crate) fn action_for_id(id: u16) -> Option<MenuAction> {
         MEDIA_SCREENSHOT => InputEvent::SaveScreenshot,
         MEDIA_EXIT => return Some(MenuAction::Close),
         MEDIA_EXPORT_RANGE => InputEvent::ExportRange,
+        MEDIA_EDIT_MODE => InputEvent::ToggleEditMode,
         PLAYBACK_TOGGLE_PAUSE => InputEvent::TogglePause,
         PLAYBACK_SEEK_BACK => InputEvent::SeekRelativeSeconds(-5),
         PLAYBACK_SEEK_FORWARD => InputEvent::SeekRelativeSeconds(5),
@@ -114,6 +117,7 @@ pub(crate) fn action_for_id(id: u16) -> Option<MenuAction> {
         PLAYBACK_TOGGLE_LOOP => InputEvent::ToggleLoopRange,
         AUDIO_VOLUME_UP => InputEvent::AdjustVolumeSteps(1),
         AUDIO_VOLUME_DOWN => InputEvent::AdjustVolumeSteps(-1),
+        AUDIO_MUTE => InputEvent::ToggleMute,
         VIDEO_ROTATE_CW => InputEvent::RotateClockwise,
         VIDEO_ROTATE_CCW => InputEvent::RotateCounterClockwise,
         VIDEO_RESET_VIEW => InputEvent::ResetView,
@@ -152,6 +156,14 @@ mod tests {
         assert_eq!(
             action_for_id(MEDIA_EXPORT_RANGE),
             Some(MenuAction::Input(InputEvent::ExportRange))
+        );
+        assert_eq!(
+            action_for_id(MEDIA_EDIT_MODE),
+            Some(MenuAction::Input(InputEvent::ToggleEditMode))
+        );
+        assert_eq!(
+            action_for_id(AUDIO_MUTE),
+            Some(MenuAction::Input(InputEvent::ToggleMute))
         );
         assert_eq!(action_for_id(u16::MAX), None);
     }

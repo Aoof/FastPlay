@@ -131,7 +131,18 @@ pub(crate) fn command_for_key(
         },
         // Ctrl+Shift+M → toggle the menu bar on or off.
         // First press only, so holding the chord does not spin the cycle.
-        vk::M => (ctrl && shift && !is_repeat).then_some(InputEvent::CycleMenuBarMode),
+        // Plain M → mute; first press only.
+        vk::M => {
+            if is_repeat {
+                None
+            } else if ctrl && shift {
+                Some(InputEvent::CycleMenuBarMode)
+            } else if !ctrl && !shift {
+                Some(InputEvent::ToggleMute)
+            } else {
+                None
+            }
+        }
         // Ctrl+R → rotate clockwise, R → toggle loop/auto-replay.
         vk::R => {
             if ctrl {
@@ -144,6 +155,8 @@ pub(crate) fn command_for_key(
         vk::E => match (ctrl, shift, is_repeat) {
             (true, true, false) => Some(InputEvent::ExportRange),
             (true, false, _) => Some(InputEvent::RotateCounterClockwise),
+            // Plain E → edit mode; first press only.
+            (false, false, false) => Some(InputEvent::ToggleEditMode),
             _ => None,
         },
         // Ctrl+F / Ctrl+B → step one frame forward / backward.
@@ -208,6 +221,10 @@ pub enum InputEvent {
     ToggleSubtitles,
     SaveScreenshot,
     ExportRange,
+    /// E → enter / leave edit mode (trim, speed, mute).
+    ToggleEditMode,
+    /// M → mute / unmute.
+    ToggleMute,
     SeekRelativeSeconds(i64),
     /// Absolute seek to a media position in milliseconds. Only produced by the
     /// benchmark automation hook (`WM_APP_SEEK_TO_MS`); no key maps to it.
@@ -384,7 +401,9 @@ mod tests {
             ),
             case("Ctrl+Shift+M (repeat)", vk::M, true, true, true, None),
             case("Ctrl+M", vk::M, true, false, false, None),
-            case("M", vk::M, false, false, false, None),
+            case("M", vk::M, false, false, false, Some(ToggleMute)),
+            case("M (repeat)", vk::M, false, false, true, None),
+            case("Shift+M", vk::M, false, true, false, None),
             case(
                 "Ctrl+O (repeat)",
                 vk::O,
@@ -414,7 +433,9 @@ mod tests {
                 false,
                 Some(RotateCounterClockwise),
             ),
-            case("E", vk::E, false, false, false, None),
+            case("E", vk::E, false, false, false, Some(ToggleEditMode)),
+            case("E (repeat)", vk::E, false, false, true, None),
+            case("Shift+E", vk::E, false, true, false, None),
             case("Ctrl+F", vk::F, true, false, false, Some(StepFrameForward)),
             case(
                 "Ctrl+F (repeat)",

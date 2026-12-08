@@ -16,6 +16,11 @@ pub enum SessionEvent {
         destination: std::path::PathBuf,
         result: Result<(), String>,
     },
+    /// Result of installing the FFmpeg command-line tools. Independent of
+    /// any open file, so it carries no generation.
+    FfmpegInstallFinished {
+        result: Result<std::path::PathBuf, String>,
+    },
     DecodeModeSelected {
         open_gen: OpenGeneration,
         seek_gen: SeekGeneration,

@@ -8,6 +8,7 @@ pub struct AudioSink {
     format: AudioStreamFormat,
     started: bool,
     volume: f32,
+    muted: bool,
     volume_scratch: Vec<u8>,
 }
 
@@ -23,6 +24,7 @@ impl AudioSink {
             format,
             started: false,
             volume: 1.0,
+            muted: false,
             volume_scratch: Vec::with_capacity(target_bytes),
         })
     }
@@ -77,7 +79,8 @@ impl AudioSink {
             return Ok(0);
         }
 
-        if (self.volume - 1.0).abs() < f32::EPSILON {
+        let gain = self.effective_gain();
+        if (gain - 1.0).abs() < f32::EPSILON {
             return self.inner.write_interleaved(
                 &frame.data[start..],
                 remaining_frames,
@@ -97,7 +100,7 @@ impl AudioSink {
             .zip(data.as_chunks::<4>().0.iter())
         {
             let value = f32::from_ne_bytes([sample[0], sample[1], sample[2], sample[3]]);
-            let scaled_value = (value * self.volume).clamp(-1.0, 1.0);
+            let scaled_value = (value * gain).clamp(-1.0, 1.0);
             out.copy_from_slice(&scaled_value.to_ne_bytes());
         }
 
@@ -111,6 +114,20 @@ impl AudioSink {
 
     pub fn volume(&self) -> f32 {
         self.volume
+    }
+
+    /// Silence output without touching the stored volume, so unmuting restores
+    /// exactly the level the user had.
+    pub fn set_muted(&mut self, muted: bool) {
+        self.muted = muted;
+    }
+
+    fn effective_gain(&self) -> f32 {
+        if self.muted {
+            0.0
+        } else {
+            self.volume
+        }
     }
 
     pub fn set_volume(&mut self, volume: f32) {

@@ -181,6 +181,7 @@ unsafe fn create_app_menu() -> Result<HMENU, windows::core::Error> {
         MEDIA_EXPORT_RANGE,
         "&Export In/Out Range...\tCtrl+Shift+E",
     )?;
+    item(media, MEDIA_EDIT_MODE, "Edit &Mode (Trim)	E")?;
     separator(media)?;
     item(media, MEDIA_EXIT, "E&xit")?;
     popup(root, media, MENU_BUTTON_MEDIA)?;
@@ -215,6 +216,7 @@ unsafe fn create_app_menu() -> Result<HMENU, windows::core::Error> {
     let audio = CreatePopupMenu()?;
     item(audio, AUDIO_VOLUME_UP, "Volume &Up\tWheel Up")?;
     item(audio, AUDIO_VOLUME_DOWN, "Volume &Down\tWheel Down")?;
+    item(audio, AUDIO_MUTE, "&Mute\tM")?;
     popup(root, audio, MENU_BUTTON_AUDIO)?;
 
     let video = CreatePopupMenu()?;

@@ -3,6 +3,7 @@ pub mod clip_range;
 pub mod commands;
 pub mod decode_thread;
 pub mod drop_stats;
+pub mod edit_mode;
 pub mod events;
 pub mod input_dispatch;
 pub mod media_ext;

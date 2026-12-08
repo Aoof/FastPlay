@@ -49,17 +49,30 @@ impl OverlayManager {
     /// Compose the window title from the current file name, playback rate, and
     /// (when decode info is shown) the active decode mode label. The bracketed
     /// suffix is omitted entirely when there is nothing to show.
+    #[cfg(test)]
     pub fn window_title(
         &self,
         source_name: Option<&str>,
         playback_rate: f64,
         decode_label: Option<&str>,
     ) -> String {
+        self.window_title_with_tags(source_name, playback_rate, decode_label, &[])
+    }
+
+    /// [`Self::window_title`] plus extra bracketed tags (e.g. `EDIT`, `MUTED`)
+    /// placed first in the suffix.
+    pub fn window_title_with_tags(
+        &self,
+        source_name: Option<&str>,
+        playback_rate: f64,
+        decode_label: Option<&str>,
+        tags: &[&str],
+    ) -> String {
         let base = source_name
             .map(|n| format!("{n} - FastPlay"))
             .unwrap_or_else(|| "FastPlay".to_owned());
 
-        let mut suffixes: Vec<String> = Vec::new();
+        let mut suffixes: Vec<String> = tags.iter().map(|tag| (*tag).to_owned()).collect();
         if (playback_rate - 1.0).abs() >= 0.01 {
             let rate_str = if playback_rate.fract() == 0.0 {
                 format!("{}x", playback_rate as u32)

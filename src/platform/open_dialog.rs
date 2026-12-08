@@ -14,6 +14,26 @@ use windows::Win32::UI::Shell::{
     IFileSaveDialog, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, SIGDN_FILESYSPATH,
 };
 
+/// Ask whether to install FFmpeg, which clip export needs. `true` means yes.
+pub fn confirm_install_ffmpeg(hwnd: HWND) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, IDYES, MB_ICONQUESTION, MB_YESNO};
+    let text: Vec<u16> = "FFmpeg is needed to export clips, and it was not found on this \
+computer.\n\nInstall it now? FastPlay will use winget (package Gyan.FFmpeg) and fall back \
+to downloading the gyan.dev build, which installs for your user only.\0"
+        .encode_utf16()
+        .collect();
+    let title: Vec<u16> = "Install FFmpeg\0".encode_utf16().collect();
+    let answer = unsafe {
+        MessageBoxW(
+            hwnd,
+            windows::core::PCWSTR(text.as_ptr()),
+            windows::core::PCWSTR(title.as_ptr()),
+            MB_YESNO | MB_ICONQUESTION,
+        )
+    };
+    answer == IDYES
+}
+
 /// Show the native Windows file open dialog. Returns `Some(path)` if the user
 /// selected a file, or `None` if the dialog was cancelled.
 ///

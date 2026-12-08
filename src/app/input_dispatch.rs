@@ -61,6 +61,8 @@ pub fn command_for(event: &InputEvent) -> Option<SessionCommand> {
             dx: *dx as f32,
             dy: *dy as f32,
         },
+        InputEvent::ToggleEditMode => SessionCommand::ToggleEditMode,
+        InputEvent::ToggleMute => SessionCommand::ToggleMute,
         InputEvent::ShowHelp => SessionCommand::ShowHelp,
         InputEvent::HideHelp => SessionCommand::HideHelp,
 

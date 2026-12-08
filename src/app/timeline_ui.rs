@@ -132,7 +132,11 @@ impl TimelineUiState {
         let seek_overlay_active = self.seek_overlay_until.is_some_and(|until| now < until);
         let visible = !is_borderless
             && duration > Duration::ZERO
-            && (hovered || self.scrubbing || replay_indicator_active || seek_overlay_active);
+            && (hovered
+                || self.scrubbing
+                || replay_indicator_active
+                || seek_overlay_active
+                || session.is_edit_mode());
         let snapshot = session.snapshot(now);
         let display_position = self.scrub_origin.unwrap_or(snapshot.position).min(duration);
         let overlay = if visible {
