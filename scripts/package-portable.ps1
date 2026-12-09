@@ -132,7 +132,14 @@ try {
         DisplayName = "pkgconf"
         OverrideParameter = "-PkgconfLicensePath"
     }
-    $pkgconfLicense = Resolve-LicenseFile @pkgconfLicenseArgs
+    # Newer FFmpeg builds no longer ship pkgconf, so its license is optional.
+    $pkgconfLicense = $null
+    try {
+        $pkgconfLicense = Resolve-LicenseFile @pkgconfLicenseArgs
+    } catch {
+        if (-not [string]::IsNullOrWhiteSpace($PkgconfLicensePath)) { throw }
+        Write-Host "pkgconf license not found; this FFmpeg build does not ship pkgconf."
+    }
 
     New-Item -ItemType Directory -Path $OutputDirectory -Force | Out-Null
 
@@ -158,7 +165,9 @@ try {
         Copy-Item -LiteralPath (Join-Path $repoRoot "packaging\THIRD-PARTY-NOTICES.txt") -Destination $bundleDirectory
         Copy-Item -LiteralPath (Join-Path $repoRoot "LICENSE") -Destination (Join-Path $licensesDirectory "FastPlay-MIT.txt")
         Copy-Item -LiteralPath $ffmpegLicense -Destination (Join-Path $licensesDirectory "FFmpeg.txt")
-        Copy-Item -LiteralPath $pkgconfLicense -Destination (Join-Path $licensesDirectory "pkgconf.txt")
+        if ($pkgconfLicense) {
+            Copy-Item -LiteralPath $pkgconfLicense -Destination (Join-Path $licensesDirectory "pkgconf.txt")
+        }
 
         Compress-Archive -LiteralPath $bundleDirectory -DestinationPath $zipPath -CompressionLevel Optimal -Force
     } finally {

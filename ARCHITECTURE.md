@@ -1063,7 +1063,7 @@ If not, it waits.
 
 **Architecture locked. Milestones M0–M6 complete.**
 
-Current release: v0.5.0
+Current release: v0.5.1
 
 Implemented:
 * single-crate Rust implementation with the module boundaries shown in §5
